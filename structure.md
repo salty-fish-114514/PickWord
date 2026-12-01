@@ -11,7 +11,7 @@
 - `shared/modelProfile.ts` 的 `detectNoThinkPrefix()` 为相应模板/模型提供 `NO_THINK_PREFIX`。
 - 候选续写、纠错、短句展开三条链路必须保持 assistant 回合前缀一致；短句展开复用续写提示词。
 - 训练样本的回合格式需与运行时逐字节一致，包括 `assistantOpen` 后的空思考块、前导文本及换行。约束解码只会重新分配合法 token 的概率，不能弥补训练与推理格式错位。
-- 纠错提示词协议版本为 `proofread-paragraph-v2`，完整拼接在 `renderer/src/lib/proofread.ts`；每次请求的非空段落从 `[0]` 编号。每次最多报告数在纠错面板调节（8–40，默认 20），请求日志版本串包含所选上限。SFT 必须复用完整运行 prompt 和协议版本，而不是只拿 system 文案与正文训练；`npm run probe` 会生成 `proofread-prompt-structures.md`，列出所有支持模板的完整样例。
+- 纠错提示词协议版本为 `proofread-paragraph-v3`，完整拼接在 `renderer/src/lib/proofread.ts`；每次请求的非空段落从 `[0]` 编号。B 类使用三个原文锚点。每次最多报告数在纠错面板调节（8–40，默认 20），请求日志版本串包含所选上限。SFT 必须复用完整运行 prompt 和协议版本；`npm run probe` 会生成 `proofread-prompt-structures.md`，列出完整样例。
 - 纠错仍用 `noThinkPrefix`，A/B/无 GBNF 输出；A 改法必须是和引用同范围的最小替换，保证编辑器接受建议不会把整句覆盖到片段范围。
 - 遇到模型反复输出同一个短答案，先核对 `prompt_version`、`predicted_n`、模型原话和实际 prompt 的回合结构，再判断模型能力。
 - 纠错 completion 经 SSE 流式接收；重复输出保护触发或到达 `n_predict` 时只保留完整闭合行，并在 UI 标记为部分结果。
@@ -43,9 +43,10 @@ PickWord/
 ├── structure.md                 # 本文：架构、数据流、文件导航
 ├── report.md                    # 静态审计发现与后续验证记录
 ├── resources/
-│   ├── backend.json             # 开发用后端配置；不应保存/提交个人机器路径
-│   └── icon.png
-├── build/                       # 安装包图标和打包资源
+│   ├── backend.json             # 开发用后端配置；不要在共享版本中保存个人机器路径
+│   ├── sponsor-payment-placeholder.svg # 订阅展示页的通用占位图
+│   └── sponsor-payment-code.png # 可选本地付款码；由 SubscriptionModule 以 glob 加载
+├── build/                       # electron-builder.yml 配置的打包图标目录；当前工作区缺失，打包前需补齐
 ├── scripts/
 │   ├── prompt-probe/            # 只读提示词/窗口/本地规则探针，不进入安装包
 │   └── vite.preview.config.mjs  # 浏览器演示预览，无 Electron
@@ -90,30 +91,32 @@ PickWord/
             ├── App.tsx          # 文库首页、设置、活动文稿与面板编排
             ├── WritingEditor.tsx # 单卷编辑器；单页/双页、IME、文本更新与交互编排
             ├── workers/
-            │   └── search.worker.ts # Web Worker：分块扫描全文查找，结果偏移转移回主线程
+            │   ├── search.worker.ts         # Web Worker：分块扫描全文查找
+            │   ├── localHints.worker.ts    # Web Worker：本地重复提示
+            │   └── highFrequency.worker.ts # Web Worker：当前纠错上下文的滑窗高频词扫描
             ├── components/
-            │   ├── setup/        # 当前设置向导、步骤组件、设备选择与表单
+            │   ├── setup/        # 设置向导、设备选择与部署表单
             │   ├── workbench/    # 上下文/大纲/角色/设定/纠错面板
-            │   ├── LibraryHome.tsx
-            │   ├── BackendSettingsPanel.tsx
-            │   ├── SettingsPanel.tsx
-            │   ├── CandidatePopover.tsx
+            │   ├── LibraryHome.tsx / OnboardingFlow.tsx / onboardingState.ts
+            │   ├── BackendSettingsPanel.tsx / SettingsPanel.tsx
+            │   ├── CandidatePopover.tsx / HighFrequencyPanel.tsx
+            │   ├── SubscriptionModule.tsx # 本地套餐/付款展示 UI（不验证实际付款）
             │   ├── ChapterPanel.tsx / ChapterTitleField.tsx
             │   ├── SearchPanel.tsx / ContextMenu.tsx
-            │   ├── BackendStatusBar.tsx / UpdateDialog.tsx
-            │   └── 其余 UI 组件（字体、图标、onboarding 等）
+            │   └── BackendStatusBar.tsx / UpdateDialog.tsx 及字体、图标等组件
             ├── lib/              # 纯逻辑、数据源与 React hooks
-            │   ├── contentEditable.ts # 双页纯文本编辑 DOM ↔ UTF-16 正文偏移/选区映射
+            │   ├── contentEditable.ts # 双页纯文本 DOM ↔ UTF-16 偏移、选区及视觉点定位
             │   ├── pagination.ts      # 页切片、双页分组与编辑后的脏页增量重排
             │   ├── useSearchWorker.ts # 查找 Worker 生命周期、防抖、请求过期与结果管理
-            │   ├── editorText.ts      # 编辑差分、光标/查找偏移与锚点映射
-            │   ├── chapters.ts       # 章节索引与正文编辑后的增量更新
+            │   ├── candidate*.ts / expansion.ts # 候选调度、后处理、多样性与短句展开
+            │   ├── proofread.ts / monotony.ts / useProofreader.ts # 模型纠错与本地规则
+            │   ├── editorText.ts / chapters.ts / outline.ts # 编辑偏移、章节与大纲锚点
             │   └── useEditHistory.ts / useVersionedSave.ts # 差分撤销与版本化保存
             ├── styles/           # base/editor/library/settings/setup 五份 CSS
             └── utils/            # UI 小工具
 ```
 
-当前只保留一个设置向导实现：`components/setup/SetupWizard.tsx`。根目录旧版 `components/SetupWizard.tsx` 与旧侧栏 `ContextSidebar.tsx` 已确认无引用，属于被模块化工作台/向导替代的重构残留，已移除。当前功能分别由 `components/setup/*`、`components/workbench/*` 和 `WritingEditor.tsx` 承担。
+当前只保留一个安装/部署向导实现：`components/setup/SetupWizard.tsx`。根目录旧版 `components/SetupWizard.tsx` 与旧侧栏 `ContextSidebar.tsx` 已移除；当前功能分别由 `components/setup/*`、`components/workbench/*` 和 `WritingEditor.tsx` 承担。首次使用引导 `components/OnboardingFlow.tsx` 是另一条独立流程，不是安装/模型部署向导（细节见下文）。
 
 ## 进程边界与数据流
 
@@ -139,11 +142,19 @@ PickWord/
 
 ### 候选、纠错与展开
 
-- **候选：** `WritingEditor → promptBuilder → candidateScheduler/provider → IPC candidates:get → main/candidates → 本机 /completion`。固定使用槽 0；renderer 做竞态检查、EOS 处理、概率软化和多样化，再交给 `CandidatePopover`。`main/candidates.ts` 候选请求设置 `n_probs`，并显式关闭 `speculative.type`：llama.cpp b8868 的 speculative 解码分支尚未填充 token 概率，故无法构造 `completion_probabilities`。无输出 / EOS 且无概率字段时仍有限重试一次；最终错误携带请求与响应概率参数及停止元数据。
-- **纠错：** `useProofreader → proofread.ts` 选择窗口、按 0 起始编号段落并构造固定版本提示词/GBNF → `llm:complete → main/llm.ts`，使用槽 1 与 SSE 重复保护。结果按段号 + 引文定位到正文区间；达到上限或循环保护时只保留完整行并标记部分结果。本地单调/专名提示在 `monotony.ts` 运行，不依赖模型。
+- **候选：** `WritingEditor → promptBuilder → candidateScheduler/provider → IPC candidates:get → main/candidates → 本机 /completion`。固定使用槽 0；renderer 做请求竞态检查、EOS 处理、概率软化和多样化，再交给 `CandidatePopover`。`main/candidates.ts` 兼容不同 llama-server 概率响应格式，检查概率记录与输出 token 对齐；遇到 UTF-8 多字节字符边界不完整时按 1→2→3 token 缓冲回退，复用 seed 延长同一条采样前缀，再只输出完整 UTF-8 候选。请求设置 `n_probs`，并显式关闭 `speculative.type`：当前相关 llama.cpp speculative 解码路径不会填充所需 token 概率。无输出/EOS 时保留有限重试；概率数据缺失等故障的诊断快照先留在主进程内存，用户主动点击“保存错误信息”才落盘，保存路径由主进程固定，不接受 renderer 路径。
+- **纠错：** `useProofreader → proofread.ts` 选择窗口、按 0 起始编号段落并构造固定版本提示词/GBNF → `llm:complete → main/llm.ts`，使用槽 1 与 SSE 重复保护。A 类定位一个锚点，B 类定位三个锚点；展示前按位置/词面去重。跨窗口的新模型发现会合并进现有问题列表，不会只因下一次扫描窗口不同就清空；编辑命中句或显式忽略才移除/更新相应记录。默认先运行本地提示；本地短语重复、段落起手式和专名扫描不依赖模型，POS 高频扫描在本地 Worker 中运行。“运行纠错”按钮先运行本地层；单独的 `proofreadModelEnabled` 开关默认关闭，打开后按钮才会一并调用模型；自动模型纠错也默认关闭。
+- **上下文词频：** 本地检查在正文/光标变化后自动构造“当前待检查窗口”，使用与手动模型检查相同的窗口解析策略，把等长屏蔽章节标记的文本交给 `workers/highFrequency.worker.ts` 扫描；不会因此调用或发送模型请求。用户随后运行模型检查时，模型使用同一窗口；自动模型检查开启后，本地扫描也沿用其自动窗口策略。Jieba `u* / y` 助词候选进入左下高频字小窗；其他 POS 按 `LOCAL_POS_THRESHOLDS` 生成词频 Issue，进入编辑器多色分组与右侧纠错面板的词性统计。两路只标触发窗口内的原文 token ranges；编辑正文后清掉旧范围并自动重扫。
 - **短句展开：** `useExpander → expansion.ts → expand:start → main/expand.ts`，复用候选提示词并使用槽 0 流式逐条展开。
 - 人物与设定卡仅用于本地窗口命中、提及计数及面板展示；不注入模型提示词。
+- **候选浮窗：** `CandidatePopover` 由编辑器选区锚定；双页光标所在纸页不在可视区域、无法测得有效锚点时清除旧坐标并隐藏浮窗，不能把旧位置夹到视口边缘或继续显示在错误页。按住隐藏键时浮窗淡化并让出鼠标；键盘跨页导航仍由编辑器处理。
+- **候选诊断：** 失败快照暂存于 `main/candidates.ts` 内存中；只有用户在浮窗点“保存错误信息”才保存到主进程固定位置。诊断文本可能包含 prompt/正文及模型响应，UI 会提示其内容；renderer 不决定保存路径。
 - `ModelProfile` 从 llama-server `/props` 获取模板、上下文长度、槽位和 EOS 信息；模板/模型家族识别是启发式，增加家族时改 `shared/modelProfile.ts` 与 `main/candidates.ts`。
+
+## 首次使用引导与订阅展示
+
+- `App.tsx` 用 `onboardingState.ts` 记录是否已完成首次引导，并提供从设置页重看的入口。`OnboardingFlow.tsx` 复用正式编辑器做短流程练习，追踪候选选择、按住隐藏键淡化浮窗、展开候选、创建大纲段等任务；练习文稿不保存到文库。
+- `SubscriptionModule.tsx` 是前端套餐/付款展示 UI。套餐 ID 只存于 localStorage，付款确认仅本地更新显示状态；当前没有支付 API、收款校验、远程会员状态或按套餐执行的功能权限控制。缺少可选 `resources/sponsor-payment-code.png` 时使用 SVG 占位图。
 
 ## 文稿与文库
 
@@ -187,9 +198,10 @@ PickWord/
 
 ## 工作台与编辑器模块
 
-- `WritingEditor.tsx` 仍是较大的单体组件（本轮审阅时约 **2.75k 行**）：负责编辑器组装、IME/键盘、文本变更、双页 DOM 协调和多项面板交互；不要把它描述成已完成拆分。
-- **正文与保存的唯一事实来源是纯文本**：单页使用 `textarea`，双页使用 `contentEditable="plaintext-only"`；页切片 / spread 仅是呈现层，分页边界不会写入文稿。`contentEditable.ts` 负责正文 DOM 提取及全局 UTF-16 选区偏移映射，保存仍从完整正文 state/ref 读入。
+- `WritingEditor.tsx` 仍是较大的单体组件（当前约 **4.1k 行**）：负责编辑器组装、IME/键盘、文本变更、双页 DOM 协调、纠错与多项面板交互；不要把它描述成已完成拆分。具体行数会随代码继续变化。
+- **正文与保存的唯一事实来源是纯文本**：单页使用 `textarea`，双页使用 `contentEditable="plaintext-only"`；页切片 / spread 仅是呈现层，分页边界不会写入文稿。`contentEditable.ts` 负责正文 DOM 提取、全局 UTF-16 选区偏移映射和指定页内的视觉点→正文偏移映射，保存仍从完整正文 state/ref 读入。
 - **双页排版路径：** `pagination.ts` 按页面指标分页；每个 spread 含两张左右并排纸页，spread 组按纵向顺序排列。正文编辑时从脏页所在段落开始增量重排，前方未变页切片复用；`WritingEditor` 在 `useLayoutEffect` 中直接逐页协调编辑 DOM（不要同时给 `pagedEditorRef` 容器添加 React 子节点），并按页缓存装饰分段。超长单段落采用小块测量与码点遍历，但重分页仍在 renderer 主线程同步执行。
+- **双页方向键跨页：** `WritingEditor.moveAcrossPageBoundary()` 只接管未带修饰键、折叠光标位于当前页首行的 `ArrowUp` 和末行的 `ArrowDown`；分别按当前纸页内的相对横坐标，在相邻页的末/首视觉行定位。页内其它方向键移动仍交给浏览器。该处理必须位于长按隐藏键的 `hideActiveRef` 短路之前，否则用户按住空格淡化候选浮窗时自定义跨页逻辑不会运行。`setEditableSelection(..., pageAffinityIndex)` 明确保留边界光标所属纸页；浮窗锚点来自不可见页面时清除旧位置而不是沿用过期坐标。
 - 当前双页使用 CSS `content-visibility: auto`，**尚未做视口 DOM 虚拟化**：所有正文页仍挂载，不能把屏外绘制优化等同于减少 DOM 节点。窗口尺寸变化采用 120 ms trailing debounce；字体/版式指标变化仍会触发重分页。
 - **查找路径：** `useSearchWorker.ts` 在查找面板开启时通过 Vite 打包的 `workers/search.worker.ts` 扫描全文；查询防抖、分块让出并取消过期请求，偏移用 `Uint32Array` 传回。正文仅在变化时发送；结果无上限，`SearchPanel.tsx` 每次只渲染 75 条。
 - 普通文本编辑会增量更新字数与章节索引（`shared/text.ts`、`chapters.ts`）；撤销/重做由 `useEditHistory.ts` 保存差分帧，`useVersionedSave.ts` 用版本号协调自动 / 手动保存，`flushRegistry.ts` 管理关窗落盘。
@@ -198,25 +210,33 @@ PickWord/
 - `components/workbench/Workbench.tsx` 分发右侧工作台 tab：`ContextTab`、`OutlineTab`、`CharactersTab`、`LoreTab`、`ProofreadTab`。
 - CSS 入口 `src/renderer/src/index.css` 只按 `base → editor → library → settings → setup` 顺序导入五份样式。
 
-### 本轮简要架构审计
+#### 本地重复与高频词阈值怎么调
+
+- **配置文件：** `src/renderer/src/lib/monotony.ts`。现有普通 POS 重复提示的窗口/步长是 `LOCAL_FREQUENCY_WINDOW`、`LOCAL_FREQUENCY_STRIDE`，各 POS 门槛是 `LOCAL_POS_THRESHOLDS`。
+- **高频字小窗当前参数：** `monotony.ts` 中的 `LOCAL_HIGH_FREQUENCY_WINDOW = 1000`、`LOCAL_HIGH_FREQUENCY_STRIDE = 250`、`LOCAL_HIGH_FREQUENCY_THRESHOLD_PER_1000 = 12` 已由 `findHighFrequencyTokens()` 使用。按全部 POS 的字面词项发现重复，再用 Jieba 原始 `u* / y` 标签把胶水词候选路由到左下小窗；单字 Jieba token 纳入。点击列表项只切换对应原文 token ranges 的高亮，不修改或选中正文。初值参考《无限恐怖》开头 10,000 码点的粗测。
+- **调整方法：** 想更敏感/少报，直接调低/调高 `LOCAL_HIGH_FREQUENCY_THRESHOLD_PER_1000`；想改变局部范围或重叠程度，分别调 `LOCAL_HIGH_FREQUENCY_WINDOW`、`LOCAL_HIGH_FREQUENCY_STRIDE`。不要改 `LOCAL_POS_THRESHOLDS` 来调这个小窗，那是原有普通 POS 重复提示的独立阈值。改完运行 `npm run typecheck` 与 `npm run probe`。
+- 候选扫描发生在 `useProofreader.run()` 确定 LLM 正文窗口时，通过 `workers/highFrequency.worker.ts` 本地执行；码点窗口内的 token ranges 转成 UTF-16 文档偏移。扫描函数和边界/重叠去重探针位于 `scripts/prompt-probe/probe-local.ts`。
+
+### 当前架构审计与维护约束
 
 1. **边界较清晰：** Electron I/O 仍位于 main，preload 暴露窄 API；分页、编辑偏移及搜索逻辑各有独立模块，renderer 没有因此直接接触 Node 文件系统。
 2. **正文一致性约束：** 双页编辑偏移和分页区间使用 UTF-16；DOM 提取必须忽略 spread/page 包装节点和空白页。改动 `contentEditable.ts`、页同步逻辑或搜索偏移时，应验证 emoji/代理对、跨页选择、撤销和保存纯文本一致。
 3. **主线程剩余热点：** 长文双页每次输入仍需同步更新 React 状态及脏页之后的分页 / 页高亮；超长单段落可能重排很大范围。搜索已转 Worker，但全量结果数组和渲染器接收 / 展示仍占内存与主线程时间。
 4. **明确的未实现项：** 页面虚拟化尚未实现；没有自动化 DOM/Electron 回归测试或真实输入延迟 / 帧率数据。纯函数基准只能用于对比算法，不作 UI 流畅度保证。
 5. **可维护性：** `WritingEditor.tsx` 仍承载较多编排责任；后续若拆分，先抽取状态转换 / hooks 与页同步控制器，保持 `content` 为唯一保存文本，避免把分页 DOM 当作持久化格式。
-- CSS 入口 `src/renderer/src/index.css` 只按 `base → editor → library → settings → setup` 顺序导入五份样式。
 
 ## 提示词探针
 
-`npm run probe` 打包并执行 `scripts/prompt-probe/index.ts`。四组探针覆盖：
+`npm run probe` 打包并执行 `scripts/prompt-probe/index.ts`。六组探针覆盖：
 
-| 文件 | 检查内容 |
-|---|---|
-| `probe-prompt.ts` | 续写/纠错 prompt 字面量、空思考块、章节标记与素材边界、bodyChars |
-| `probe-window.ts` | 纠错窗口、面板命中范围和章节标记掩码 |
-| `probe-materials.ts` | 角色/设定候选提取、别名、提及计数和卡片结构 |
-| `probe-local.ts` | 本地重复、段落开头单调和专名变体规则 |
+| 文件                           | 检查内容                                                                             |
+| ------------------------------ | ------------------------------------------------------------------------------------ |
+| `probe-prompt.ts`              | 四类续写与校对的当前 Qwen ChatML prompt、统一空思考块、章节标记与素材边界、bodyChars |
+| `probe-window.ts`              | 纠错窗口、面板命中范围和章节标记掩码                                                 |
+| `probe-materials.ts`           | 角色/设定候选提取、别名、提及计数和卡片结构                                          |
+| `probe-local.ts`               | 本地重复、段落开头单调和专名变体规则                                                 |
+| `probe-proofread.ts`           | 校对段号重置、A/B 解析、精确段内定位和循环保护                                       |
+| `probe-proofread-reference.ts` | 当前 Qwen ChatML 校对完整提示词与 GBNF 参考文件生成                                  |
 
 探针是**供人工审阅提示词和纯逻辑的只读开发工具**，不是应用运行测试，也不进入安装包。它们不属于 `tsconfig` 的 `src/**` 检查范围；改完提示词相关代码后应运行 `npm run probe` 并逐项核对。
 
@@ -238,33 +258,39 @@ npm run start              # electron-vite 预览构建结果
 
 ## 文件导航
 
-| 工作 | 主要文件 |
-|---|---|
-| 启动门控/设置向导 | `Bootstrap.tsx`、`main/setup.ts`、`components/setup/SetupWizard.tsx`、`shared/ipc.ts` |
-| 模型与推理设置 | `BackendSettingsPanel.tsx`、`shared/backendArgs.ts`、`main/backendConfig.ts` |
-| 硬件推荐/部署/下载 | `main/hardware.ts`、`main/catalog.ts`、`main/deploy.ts`、`main/downloader.ts` |
-| 后端启动/进度/设备 | `main/backend.ts`、`main/loadProgress.ts`、`main/devices.ts` |
-| 更新 | `main/updater.ts`、`lib/useUpdater.ts`、`components/UpdateDialog.tsx`、IPC 表与 preload |
-| 提示词/模型模板 | `lib/promptBuilder.ts`、`shared/modelProfile.ts`、`scripts/prompt-probe/` |
-| 候选生成与重排 | `main/candidates.ts`、`lib/candidateProvider.ts`、`lib/candidateScheduler.ts`、`lib/candidatePostprocess.ts`、`lib/candidateDiversity.ts` |
-| 纠错/本地提示 | `lib/proofread.ts`、`lib/monotony.ts`、`lib/useProofreader.ts`、`main/llm.ts`、`ProofreadTab.tsx` |
-| 短句展开 | `lib/expansion.ts`、`lib/useExpander.ts`、`main/expand.ts`、候选浮层 |
-| 大纲/章节/锚点 | `lib/outline.ts`、`lib/chapters.ts`、`lib/editorText.ts`、`OutlineTab.tsx`、`ChapterPanel.tsx` |
-| 单页/双页正文映射与分页 | `WritingEditor.tsx`、`lib/contentEditable.ts`、`lib/pagination.ts`、`lib/decorations.ts`、`styles/editor.css` |
-| 全文查找与结果分页 | `lib/useSearchWorker.ts`、`workers/search.worker.ts`、`components/SearchPanel.tsx` |
-| 文库/文件导入/导出 | `main/library.ts`、`lib/library.ts`、`lib/openFile.ts`、`main/documents.ts` |
-| 保存/撤销/关窗 | `lib/useVersionedSave.ts`、`lib/useEditHistory.ts`、`lib/flushRegistry.ts`、`Bootstrap.tsx` |
-| 设置/字体/样式 | `lib/settings.ts`、`components/SettingsPanel.tsx`、`lib/fonts.ts`、`components/FontPicker.tsx`、`styles/*.css` |
-| 新增 IPC | `shared/ipc.ts` → `main/index.ts` handler → `preload/index.ts` API → renderer 调用处 |
+| 工作                    | 主要文件                                                                                                                                  |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 启动门控/设置向导       | `Bootstrap.tsx`、`main/setup.ts`、`components/setup/SetupWizard.tsx`、`shared/ipc.ts`                                                     |
+| 模型与推理设置          | `BackendSettingsPanel.tsx`、`shared/backendArgs.ts`、`main/backendConfig.ts`                                                              |
+| 硬件推荐/部署/下载      | `main/hardware.ts`、`main/catalog.ts`、`main/deploy.ts`、`main/downloader.ts`                                                             |
+| 后端启动/进度/设备      | `main/backend.ts`、`main/loadProgress.ts`、`main/devices.ts`                                                                              |
+| 更新                    | `main/updater.ts`、`lib/useUpdater.ts`、`components/UpdateDialog.tsx`、IPC 表与 preload                                                   |
+| 提示词/模型模板         | `lib/promptBuilder.ts`、`shared/modelProfile.ts`、`scripts/prompt-probe/`                                                                 |
+| 候选生成与重排          | `main/candidates.ts`、`lib/candidateProvider.ts`、`lib/candidateScheduler.ts`、`lib/candidatePostprocess.ts`、`lib/candidateDiversity.ts` |
+| 候选浮窗/请求诊断       | `components/CandidatePopover.tsx`、`main/candidates.ts`、`shared/ipc.ts`、`preload/index.ts`                                               |
+| 纠错/本地提示           | `lib/proofread.ts`、`lib/monotony.ts`、`lib/useProofreader.ts`、`main/llm.ts`、`main/proofreadGuard.ts`、`ProofreadTab.tsx`              |
+| 高频词小窗              | `lib/monotony.ts`、`lib/useProofreader.ts`、`workers/highFrequency.worker.ts`、`components/HighFrequencyPanel.tsx`                       |
+| 短句展开                | `lib/expansion.ts`、`lib/useExpander.ts`、`main/expand.ts`、候选浮层                                                                      |
+| 大纲/章节/锚点          | `lib/outline.ts`、`lib/chapters.ts`、`lib/editorText.ts`、`OutlineTab.tsx`、`ChapterPanel.tsx`                                            |
+| 单页/双页正文映射与分页 | `WritingEditor.tsx`、`lib/contentEditable.ts`、`lib/pagination.ts`、`lib/decorations.ts`、`styles/editor.css`                             |
+| 全文查找与结果分页      | `lib/useSearchWorker.ts`、`workers/search.worker.ts`、`components/SearchPanel.tsx`                                                        |
+| 文库/文件导入/导出      | `main/library.ts`、`lib/library.ts`、`lib/openFile.ts`、`main/documents.ts`                                                               |
+| 保存/撤销/关窗          | `lib/useVersionedSave.ts`、`lib/useEditHistory.ts`、`lib/flushRegistry.ts`、`Bootstrap.tsx`                                               |
+| 设置/字体/样式          | `lib/settings.ts`、`components/SettingsPanel.tsx`、`lib/fonts.ts`、`components/FontPicker.tsx`、`styles/*.css`                            |
+| 首次使用引导            | `App.tsx`、`components/OnboardingFlow.tsx`、`components/onboardingState.ts`、`WritingEditor.tsx`                                          |
+| 套餐/付款展示 UI        | `components/SubscriptionModule.tsx`、`resources/sponsor-payment-placeholder.svg`（当前无支付后端）                                         |
+| 双页跨页方向键          | `WritingEditor.tsx`、`lib/contentEditable.ts`、`styles/editor.css`                                                                        |
+| 新增 IPC                | `shared/ipc.ts` → `main/index.ts` handler → `preload/index.ts` API → renderer 调用处                                                      |
 
 ## 已知边界
 
 - 仅支持 Windows；硬件推荐是启发式，不是 GPU/模型兼容保证。
 - `ModelProfile` 模板家族识别基于 `/props` 字段和模型名关键词；新家族需用探针和实机模型验证。
 - 没有自动化单元测试套件。探针用于审阅纯函数输出，不覆盖 IPC、文件系统、安装器或 Windows 设备集成。
+- 当前工作区没有 `build/icon.ico`、`build/icon.icns`、`build/icon.png` 等资源，但 `electron-builder.yml` 仍引用 `build/icon.ico` 且设置 `build` 为 buildResources；执行桌面打包前需恢复/提供这些资源。常规 `npm run build` 不经过 electron-builder，因此不能据此判断安装包图标资源完整。
 - `WritingEditor.tsx` 仍集中较多 IME、键盘和文本写入逻辑，后续可继续拆分，但需维持编辑偏移、大纲锚点、撤销栈和保存状态的一致性。
 - 更新包如果没有可用的 GitHub SHA-256 digest，仍缺独立签名验证。
 
 ---
 
-*本文只描述当前目录、职责和稳定的维护约束；功能变更历史请看 README/release notes，审计问题与处理情况请看 `report.md`。*
+_本文只描述当前目录、职责和稳定的维护约束；功能变更历史请看 README/release notes，审计问题与处理情况请看 `report.md`。_
