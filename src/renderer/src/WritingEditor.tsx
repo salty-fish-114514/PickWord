@@ -27,17 +27,30 @@ import {
 import { BackendStatusBar } from "./components/BackendStatusBar";
 import { formatEta } from "./lib/format";
 import { BrandLogo } from "./components/BrandLogo";
-import { CandidatePopover, type CandidatePopoverHandle } from "./components/CandidatePopover";
+import {
+  CandidatePopover,
+  type CandidatePopoverHandle,
+} from "./components/CandidatePopover";
 import { ChapterPanel } from "./components/ChapterPanel";
 import { ChapterTitleField } from "./components/ChapterTitleField";
 import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { FontPicker, FontSizePicker } from "./components/FontPicker";
 import { GentleToast } from "./components/GentleToast";
 import { Icon } from "./components/Icon";
+import { HighFrequencyPanel } from "./components/HighFrequencyPanel";
 import { SearchPanel } from "./components/SearchPanel";
 import { SubscriptionModule } from "./components/SubscriptionModule";
-import { WorkbenchPanel, WorkbenchRail, type WorkbenchTab } from "./components/workbench/Workbench";
-import { countChars, countCharsDelta, REBUILD_HINT_CHARS, safeFileName } from "../../shared/text";
+import {
+  WorkbenchPanel,
+  WorkbenchRail,
+  type WorkbenchTab,
+} from "./components/workbench/Workbench";
+import {
+  countChars,
+  countCharsDelta,
+  REBUILD_HINT_CHARS,
+  safeFileName,
+} from "../../shared/text";
 import { postprocessCandidates } from "./lib/candidatePostprocess";
 import {
   BACKEND_TOP_K,
@@ -46,7 +59,10 @@ import {
   estimatePrefillSeconds,
   sampleByProbability,
 } from "./lib/candidateProvider";
-import { CandidateScheduler, type CandidateJob } from "./lib/candidateScheduler";
+import {
+  CandidateScheduler,
+  type CandidateJob,
+} from "./lib/candidateScheduler";
 import {
   chapterAt,
   chapterLabel,
@@ -60,13 +76,29 @@ import {
   type Chapter,
   type VolumeSummary,
 } from "./lib/chapters";
-import { splitByDecorations, type Decoration, type DecorationSegment } from "./lib/decorations";
+import {
+  splitByDecorations,
+  type Decoration,
+  type DecorationSegment,
+} from "./lib/decorations";
 import { fontStackFor } from "./lib/fonts";
-import { editableCaretPoint, plainText, readEditableSelection, setEditableSelection } from "./lib/contentEditable";
+import {
+  editableCaretPoint,
+  editableOffsetAtPoint,
+  plainText,
+  readEditableSelection,
+  setEditableSelection,
+} from "./lib/contentEditable";
 import { ISSUE_KIND_LABEL, type Issue } from "./lib/proofread";
+import type { HighFrequencyTokenGroup } from "./lib/monotony";
 import { useProofreader } from "./lib/useProofreader";
 import { useExpander, type ExpandItem } from "./lib/useExpander";
-import { paginateText, repaginateAfterEdit, spreadPages, type PageSlice } from "./lib/pagination";
+import {
+  paginateText,
+  repaginateAfterEdit,
+  spreadPages,
+  type PageSlice,
+} from "./lib/pagination";
 import {
   commonPrefixLength,
   diffEditSpan,
@@ -101,7 +133,14 @@ import {
   slidingWindowMaxBodyLen,
   type BuildPromptArgs,
 } from "./lib/promptBuilder";
-import { HOLD_KEY_SHORT, holdKeyChar, matchesHoldKey, matchesHoldKeyByCode, type HoldKey, type SettingsValues } from "./lib/settings";
+import {
+  HOLD_KEY_SHORT,
+  holdKeyChar,
+  matchesHoldKey,
+  matchesHoldKeyByCode,
+  type HoldKey,
+  type SettingsValues,
+} from "./lib/settings";
 import type {
   BookRef,
   Candidate,
@@ -150,8 +189,14 @@ const PROOFREAD_HIGHLIGHT_NAMES = [
   "pw-proofread-local",
   "pw-proofread-local-active",
 ] as const;
+let dynamicLocalHighlightNames: string[] = [];
+let dynamicLocalHighlightStyle: HTMLStyleElement | null = null;
 
-function rangeForTextOffsets(root: HTMLElement, start: number, end: number): Range | null {
+function rangeForTextOffsets(
+  root: HTMLElement,
+  start: number,
+  end: number,
+): Range | null {
   if (start < 0 || end <= start) return null;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let cursor = 0;
@@ -174,7 +219,25 @@ function rangeForTextOffsets(root: HTMLElement, start: number, end: number): Ran
   return cursor >= end ? range : null;
 }
 
-function textRectAtOffset(root: HTMLElement, text: string, offset: number): DOMRect | null {
+/** 自动展开只在段末/句末启动；把光标后的当前段落当作判定窗口。 */
+function isAutoExpansionBoundary(text: string, offset: number): boolean {
+  const caret = Math.max(0, Math.min(offset, text.length));
+  const paragraphEnd = text.indexOf("\n", caret);
+  const suffix = text.slice(
+    caret,
+    paragraphEnd < 0 ? text.length : paragraphEnd,
+  );
+  // 空白后没有正文 = 段末；或当前段落剩余内容全部为标点 = 句末位置。
+  return Array.from(suffix).every(
+    (character) => /\s/u.test(character) || /\p{P}/u.test(character),
+  );
+}
+
+function textRectAtOffset(
+  root: HTMLElement,
+  text: string,
+  offset: number,
+): DOMRect | null {
   const target = Math.max(0, Math.min(offset, text.length));
   const measure = (start: number) => {
     const range = rangeForTextOffsets(root, start, start + 1);
@@ -196,22 +259,86 @@ function textRectAtOffset(root: HTMLElement, text: string, offset: number): DOMR
   return null;
 }
 /** Paint issue ranges without inserting spans in the plain-text mirror used by both page layouts. */
-function updateProofreadHighlights(root: HTMLElement | null, decorations: readonly Decoration[]): void {
-  type Registry = { set: (name: string, value: unknown) => void; delete: (name: string) => boolean };
-  type HighlightConstructor = new (...ranges: Range[]) => unknown;
-  const registry = (window.CSS as typeof CSS & { highlights?: Registry }).highlights;
-  for (const name of PROOFREAD_HIGHLIGHT_NAMES) registry?.delete(name);
-  const HighlightType = (window as Window & { Highlight?: HighlightConstructor }).Highlight;
-  if (!root || !registry || !HighlightType || decorations.length === 0) return;
+function updateProofreadHighlights(
+  root: HTMLElement | null,
+  decorations: readonly Decoration[],
+): void {
+  type Registry = {
+    set: (name: string, value: unknown) => void;
+    delete: (name: string) => boolean;
+  };
+  type HighlightValue = { priority?: number };
+  type HighlightConstructor = new (...ranges: Range[]) => HighlightValue;
+  const registry = (window.CSS as typeof CSS & { highlights?: Registry })
+    .highlights;
+  for (const name of [
+    ...PROOFREAD_HIGHLIGHT_NAMES,
+    ...dynamicLocalHighlightNames,
+  ])
+    registry?.delete(name);
+  dynamicLocalHighlightNames = [];
+  if (!dynamicLocalHighlightStyle) {
+    dynamicLocalHighlightStyle = document.createElement("style");
+    dynamicLocalHighlightStyle.dataset.pickwordLocalHighlights = "";
+    document.head.appendChild(dynamicLocalHighlightStyle);
+  }
+  const HighlightType = (
+    window as Window & { Highlight?: HighlightConstructor }
+  ).Highlight;
+  if (!root || !registry || !HighlightType || decorations.length === 0) {
+    if (dynamicLocalHighlightStyle) dynamicLocalHighlightStyle.textContent = "";
+    return;
+  }
+
+  const localGroupIds = [
+    ...new Set(
+      decorations
+        .filter((decoration) => decoration.tone === "local")
+        .map((decoration) => decoration.groupId ?? "local:other"),
+    ),
+  ].sort();
+  const localNames = new Map(
+    localGroupIds.map((groupId, index) => [
+      groupId,
+      `pw-proofread-local-${index}`,
+    ]),
+  );
+  const styleRules: string[] = [];
+  localGroupIds.forEach((groupId, index) => {
+    const name = localNames.get(groupId)!;
+    const hue = Math.round((index * 137.508) % 360);
+    dynamicLocalHighlightNames.push(name, `${name}-active`);
+    styleRules.push(
+      `::highlight(${name}){background-color:hsla(${hue},78%,72%,.38)}`,
+      `::highlight(${name}-active){background-color:hsla(${hue},82%,66%,.58)}`,
+      `.app-root[data-theme="dark"] ::highlight(${name}){background-color:hsla(${hue},62%,48%,.34)}`,
+      `.app-root[data-theme="dark"] ::highlight(${name}-active){background-color:hsla(${hue},72%,56%,.54)}`,
+    );
+  });
+  dynamicLocalHighlightStyle.textContent = styleRules.join("\n");
 
   const grouped = new Map<string, Range[]>();
   for (const decoration of decorations) {
-    const type = decoration.kind === "wavy" ? "grammar" : decoration.tone === "local" ? "local" : "monotony";
-    const name = `pw-proofread-${type}${decoration.active ? "-active" : ""}`;
+    const baseName =
+      decoration.kind === "wavy"
+        ? "pw-proofread-grammar"
+        : decoration.tone === "local"
+          ? (localNames.get(decoration.groupId ?? "local:other") ??
+            "pw-proofread-local")
+          : "pw-proofread-monotony";
+    const name = `${baseName}${decoration.active ? "-active" : ""}`;
     const range = rangeForTextOffsets(root, decoration.start, decoration.end);
     if (range) grouped.set(name, [...(grouped.get(name) ?? []), range]);
   }
-  for (const [name, ranges] of grouped) registry.set(name, new HighlightType(...ranges));
+  for (const [name, ranges] of grouped) {
+    const highlight = new HighlightType(...ranges);
+    highlight.priority = name.endsWith("-active")
+      ? 2
+      : name.includes("-local-")
+        ? 1
+        : 0;
+    registry.set(name, highlight);
+  }
 }
 
 const MemoizedPagedHighlightPage = memo(function PagedHighlightPage({
@@ -221,7 +348,11 @@ const MemoizedPagedHighlightPage = memo(function PagedHighlightPage({
   page: PageSlice;
   segments: DecorationSegment[];
 }) {
-  return <div className="paged-page">{renderDecorationRuns(segments, `highlight-${page.index}`)}</div>;
+  return (
+    <div className="paged-page">
+      {renderDecorationRuns(segments, `highlight-${page.index}`)}
+    </div>
+  );
 });
 
 /** 启动时决定数据源：Electron 走真实 IPC，浏览器走演示 mock。 */
@@ -234,7 +365,10 @@ interface FileBanner {
 }
 
 /** 实际生效的模型上下文长度：优先用主进程从 llama-server 读到的值，读不到才用设置里的。 */
-function effectiveContextLen(profile: ModelProfile | null, settings: SettingsValues): number {
+function effectiveContextLen(
+  profile: ModelProfile | null,
+  settings: SettingsValues,
+): number {
   return profile?.contextLength ?? settings.modelContextLen;
 }
 
@@ -255,9 +389,14 @@ function promptArgsFor(
   profile: ModelProfile | null,
 ): BuildPromptArgs {
   const chapterIndex = parseChapters(text);
-  const segment = segmentAt(layoutOutline(text, chapterIndex, ctx.outlineSegments), chapterIndex, caret);
+  const segment = segmentAt(
+    layoutOutline(text, chapterIndex, ctx.outlineSegments),
+    chapterIndex,
+    caret,
+  );
   const injecting = segmentInjects(segment, caret, ctx.outlineEnabled);
-  const outlineText = injecting && segment.segment ? segment.segment.text : undefined;
+  const outlineText =
+    injecting && segment.segment ? segment.segment.text : undefined;
   const styleText = ctx.styleEnabled ? ctx.styleText : undefined;
   const modelContextLen = effectiveContextLen(profile, settings);
   const template = profile?.template;
@@ -266,7 +405,13 @@ function promptArgsFor(
 
   let anchorOffset: number | null = null;
   if (injecting) {
-    const limit = bodyHardLimit(modelContextLen, styleText, outlineText, template, noThinkPrefix);
+    const limit = bodyHardLimit(
+      modelContextLen,
+      styleText,
+      outlineText,
+      template,
+      noThinkPrefix,
+    );
     if (caret - segment.start < limit) anchorOffset = segment.start;
   }
 
@@ -290,7 +435,8 @@ function promptArgsFor(
    ════════════════════════════════════════════════════════════════ */
 
 /** 新手引导试做页要打勾的四件事；正常运行不传 onTaskEvent。 */
-export type WritingTaskEvent = "candidate-accepted" | "hold-hide" | "hold-expand" | "outline-segment";
+export type WritingTaskEvent =
+  "candidate-accepted" | "hold-hide" | "hold-expand" | "outline-segment";
 
 export interface WritingEditorProps {
   initial: DocumentPayload;
@@ -305,7 +451,10 @@ export interface WritingEditorProps {
   /** 顶栏「自动保存」开关直接写进设置（持久化），所以由 App 提供修改入口。 */
   onToggleAutoSave: (enabled: boolean) => void;
   /** 面板里的持久化开关（纠错的自动检查 / 本地提示）。 */
-  onSettingChange: <K extends keyof SettingsValues>(key: K, value: SettingsValues[K]) => void;
+  onSettingChange: <K extends keyof SettingsValues>(
+    key: K,
+    value: SettingsValues[K],
+  ) => void;
   onSave: (document: DocumentPayload) => Promise<LibraryEntry>;
   onBack: () => void;
   /** 新手引导试做页用：真实完成一次对应操作时报一个事件，不影响任何既有逻辑。 */
@@ -344,8 +493,13 @@ export function WritingEditor({
   /* ── 文稿与光标 ───────────────────────────────── */
   const [title, setTitle] = useState(initial.title);
   const [content, setContent] = useState(initial.content);
-  const [characterCount, setCharacterCount] = useState(() => countChars(initial.content));
-  const [selection, setSelection] = useState<SelectionRange>({ start: initialCaret, end: initialCaret });
+  const [characterCount, setCharacterCount] = useState(() =>
+    countChars(initial.content),
+  );
+  const [selection, setSelection] = useState<SelectionRange>({
+    start: initialCaret,
+    end: initialCaret,
+  });
 
   /* ── 写作上下文（风格 / 总纲备忘 / 大纲段）。旧旁车（≤ v4）在这里一次迁移成大纲段。 ── */
   const [context, setContext] = useState<ContextState>(() => {
@@ -358,16 +512,21 @@ export function WritingEditor({
         outlineSegments: sortSegments(initial.outlineSegments),
       };
     }
-    const migrated = migrateLegacyOutline(initial.content, parseChapters(initial.content), {
-      outlineText: initial.outlineText,
-      chapterOutlines: initial.chapterOutlines ?? {},
-      anchor: initial.anchor,
-    });
+    const migrated = migrateLegacyOutline(
+      initial.content,
+      parseChapters(initial.content),
+      {
+        outlineText: initial.outlineText,
+        chapterOutlines: initial.chapterOutlines ?? {},
+        anchor: initial.anchor,
+      },
+    );
     return {
       styleEnabled: initial.styleEnabled,
       styleText: initial.styleText,
       // 旧版的开关管「总纲 + 分章」：迁出了段就沿用作者原来的开关；没有段就默认开着（新段默认注入）
-      outlineEnabled: migrated.segments.length > 0 ? initial.outlineEnabled : true,
+      outlineEnabled:
+        migrated.segments.length > 0 ? initial.outlineEnabled : true,
       outlineText: migrated.notes,
       outlineSegments: migrated.segments,
     };
@@ -378,17 +537,22 @@ export function WritingEditor({
   const clearOutlineFocus = useCallback(() => setOutlineFocusKey(null), []);
 
   /* ── 角色卡 / 设定（长篇各卷共用，随文稿一起保存） ── */
-  const [materials, setMaterials] = useState<Materials>(initial.materials ?? EMPTY_MATERIALS);
+  const [materials, setMaterials] = useState<Materials>(
+    initial.materials ?? EMPTY_MATERIALS,
+  );
 
   /* ── 面板开合。右侧面板默认折叠：第一次打开软件只看到干净的编辑区。 ── */
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab | null>(null);
 
   /* ── 纠错（lib/useProofreader.ts）：人名不算重复 ── */
   const ignoreNames = useMemo(
-    () => [
-      ...materials.characters.flatMap((card) => [card.name, ...card.aliases]),
-      ...materials.lore.flatMap((entry) => [entry.name, ...entry.aliases]),
-    ].map((name) => name.trim()).filter((name) => name.length >= 2),
+    () =>
+      [
+        ...materials.characters.flatMap((card) => [card.name, ...card.aliases]),
+        ...materials.lore.flatMap((entry) => [entry.name, ...entry.aliases]),
+      ]
+        .map((name) => name.trim())
+        .filter((name) => name.length >= 2),
     [materials],
   );
   const proofreader = useProofreader({
@@ -398,12 +562,20 @@ export function WritingEditor({
     noThinkPrefix: backend.profile?.noThinkPrefix ?? "",
     backendReady: candidateSource.isDemo || backendStatus === "ready",
     slots: backend.profile?.slots ?? 1,
-    auto: settings.proofreadAuto,
-    local: settings.proofreadLocal,
+    auto: settings.proofreadAuto && settings.proofreadModelEnabled,
+    local: true,
     maxFindings: settings.proofreadMaxFindings,
     ignoreNames,
   });
-
+  const [activeHighFrequencySelection, setActiveHighFrequencySelection] =
+    useState<{
+      word: string;
+      items: typeof proofreader.highFrequencyItems;
+    } | null>(null);
+  const activeHighFrequencyWord =
+    activeHighFrequencySelection?.items === proofreader.highFrequencyItems
+      ? activeHighFrequencySelection.word
+      : null;
   /* ── 短句展开（lib/useExpander.ts）：浮窗里的候选行依次长成短句 ── */
   const expander = useExpander();
   /** 停笔自动展开的计时器。 */
@@ -418,13 +590,19 @@ export function WritingEditor({
   const candidatePromptRef = useRef("");
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  } | null>(null);
 
   /* ── 查找替换 ─────────────────────────────────── */
   const [searchQuery, setSearchQuery] = useState("");
   const [replacement, setReplacement] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [preferredSearchOffset, setPreferredSearchOffset] = useState<number | null>(null);
+  const [preferredSearchOffset, setPreferredSearchOffset] = useState<
+    number | null
+  >(null);
   const [searchFocusSignal, setSearchFocusSignal] = useState(0);
 
   /* ── 候选浮层 ─────────────────────────────────── */
@@ -433,7 +611,9 @@ export function WritingEditor({
   const [candidateOpen, setCandidateOpen] = useState(false);
   const [candidateLoading, setCandidateLoading] = useState(false);
   const [candidateError, setCandidateError] = useState<string | null>(null);
-  const [candidateErrorRequestId, setCandidateErrorRequestId] = useState<string | null>(null);
+  const [candidateErrorRequestId, setCandidateErrorRequestId] = useState<
+    string | null
+  >(null);
   /** 空候选提示：模型这次没给出可插入的词，不是故障。 */
   const [candidateNotice, setCandidateNotice] = useState<string | null>(null);
   /** 长按「隐藏浮窗键」期间浮窗走「浮窗淡化」（.is-faded + 让出鼠标），不是不渲染。 */
@@ -445,16 +625,24 @@ export function WritingEditor({
 
   /* ── 其它 ─────────────────────────────────────── */
   const [isComposing, setIsComposing] = useState(false);
-  const [viewportSize, setViewportSize] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
   const [logText, setLogText] = useState<string | null>(null);
   const [windowStart, setWindowStart] = useState(0);
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
   /** 重算上下文的提示文案（含预计耗时）；null = 不提示。 */
   const [rebuildHint, setRebuildHint] = useState<string | null>(null);
   const [toastVisible, setToastVisible] = useState(false);
-  const [fileBanner, setFileBanner] = useState<FileBanner | null>(sourceFormat === "docx"
-    ? { kind: "info", text: "这篇文稿由 Word 导入，只保留纯文本。原 Word 文件不会被修改；文库以 TXT 保存正文。" }
-    : null);
+  const [fileBanner, setFileBanner] = useState<FileBanner | null>(
+    sourceFormat === "docx"
+      ? {
+          kind: "info",
+          text: "这篇文稿由 Word 导入，只保留纯文本。原 Word 文件不会被修改；文库以 TXT 保存正文。",
+        }
+      : null,
+  );
 
   /* ── refs：跨事件、跨异步回调保存最新值 ────────────── */
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -462,37 +650,69 @@ export function WritingEditor({
   const activeEditorRef = useRef<HTMLTextAreaElement | HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const stablePageSlicesRef = useRef<PageSlice[]>([]);
-  const pageCacheRef = useRef<{ text: string; metricsKey: string; pages: PageSlice[] }>({
+  const pageCacheRef = useRef<{
+    text: string;
+    metricsKey: string;
+    pages: PageSlice[];
+  }>({
     text: "",
     metricsKey: "",
     pages: [],
   });
-  const pendingPageEditRef = useRef<{ oldText: string; newText: string; changeStart: number } | null>(null);
+  const pendingPageEditRef = useRef<{
+    oldText: string;
+    newText: string;
+    changeStart: number;
+  } | null>(null);
   const pageDecorationCacheRef = useRef(
-    new WeakMap<PageSlice, { signature: string; segments: DecorationSegment[] }>(),
+    new WeakMap<
+      PageSlice,
+      { signature: string; segments: DecorationSegment[] }
+    >(),
   );
 
-  function currentEditor() {
-    return activeEditorRef.current;
-  }
+  const currentEditor = useCallback(() => activeEditorRef.current, []);
 
   function currentEditorText(editor = currentEditor()): string {
     if (!editor) return contentRef.current;
-    return editor instanceof HTMLTextAreaElement ? editor.value : plainText(editor);
+    return editor instanceof HTMLTextAreaElement
+      ? editor.value
+      : plainText(editor);
   }
 
   function currentEditorSelection(editor = currentEditor()): SelectionRange {
     if (!editor) return selectionRef.current;
-    return editor instanceof HTMLTextAreaElement
-      ? { start: editor.selectionStart, end: editor.selectionEnd }
-      : readEditableSelection(editor);
+    if (editor instanceof HTMLTextAreaElement)
+      return { start: editor.selectionStart, end: editor.selectionEnd };
+    const nativeSelection = document.getSelection();
+    if (
+      !nativeSelection?.anchorNode ||
+      !nativeSelection.focusNode ||
+      !editor.contains(nativeSelection.anchorNode) ||
+      !editor.contains(nativeSelection.focusNode)
+    )
+      // Browser can briefly report a boundary outside the editable subtree while
+      // navigating between page blocks. Keep the last valid global caret instead
+      // of interpreting that transient state as offset zero (page one's start).
+      return selectionRef.current;
+    return readEditableSelection(editor);
   }
 
-  function setEditorSelection(start: number, end = start, editor = currentEditor()) {
-    if (!editor) return;
-    if (editor instanceof HTMLTextAreaElement) editor.setSelectionRange(start, end);
-    else setEditableSelection(editor, { start, end });
-  }
+  const setEditorSelection = useCallback(
+    (
+      start: number,
+      end = start,
+      editor:
+        HTMLTextAreaElement | HTMLDivElement | null = activeEditorRef.current,
+      pageAffinityIndex?: number,
+    ) => {
+      if (!editor) return;
+      if (editor instanceof HTMLTextAreaElement)
+        editor.setSelectionRange(start, end);
+      else setEditableSelection(editor, { start, end }, pageAffinityIndex);
+    },
+    [],
+  );
 
   function selectEditor(editor = currentEditor()) {
     if (!editor) return;
@@ -504,7 +724,12 @@ export function WritingEditor({
   const contentRef = useRef(content);
   const characterCountRef = useRef(characterCount);
   const titleRef = useRef(title);
-  const selectionRef = useRef<SelectionRange>({ start: initialCaret, end: initialCaret });
+  const selectionRef = useRef<SelectionRange>({
+    start: initialCaret,
+    end: initialCaret,
+  });
+  const selectionSyncRef = useRef<() => void>(() => undefined);
+  const selectionSyncFrameRef = useRef<number | null>(null);
   const contextRef = useRef(context);
   const materialsRef = useRef(materials);
   const settingsRef = useRef(settings);
@@ -512,16 +737,26 @@ export function WritingEditor({
   const profileRef = useRef(backend.profile);
   const compositionRef = useRef(false);
   const editorFocusedRef = useRef(false);
+  const handleSurfaceFocusRef = useRef<
+    (editor: HTMLTextAreaElement | HTMLDivElement) => void
+  >(() => undefined);
   const mountCandidateFallbackStartedRef = useRef(false);
-  const mountCandidateFallbackSnapshotRef = useRef<{ text: string; range: SelectionRange } | null>(null);
+  const mountCandidateFallbackSnapshotRef = useRef<{
+    text: string;
+    range: SelectionRange;
+  } | null>(null);
 
   // 候选请求调度（防抖 / 单飞 / 最新优先）；runner 每次渲染更新成最新闭包
-  const [scheduler] = useState(() => new CandidateScheduler(candidateSource.supportsCancel));
+  const [scheduler] = useState(
+    () => new CandidateScheduler(candidateSource.supportsCancel),
+  );
   const lastPromptRef = useRef("");
 
   // 长按隐藏浮窗
   const hideTimerRef = useRef<number | null>(null);
   const hideActiveRef = useRef(false);
+  /** Space 按压若与 IME 合成重叠，标记为输入法所有，禁止 keyup 再手动补空格。 */
+  const spacePressRef = useRef<{ imeOwned: boolean } | null>(null);
   /** 本次淡化是否暂停了候选工作；松开后由 effect 补一次请求恢复。 */
   const holdPausedRef = useRef(false);
 
@@ -537,7 +772,12 @@ export function WritingEditor({
   }));
 
   // 保存：版本号驱动；主进程如因重名调整了标题，让编辑器显示实际保存的名字。
-  const { saveStatus, markDirty, save: performSave, saveRef } = useVersionedSave(async (isLatest) => {
+  const {
+    saveStatus,
+    markDirty,
+    save: performSave,
+    saveRef,
+  } = useVersionedSave(async (isLatest) => {
     const entry = await onSave(buildPayload());
     if (isLatest() && entry.title !== titleRef.current) {
       titleRef.current = entry.title;
@@ -577,10 +817,12 @@ export function WritingEditor({
   const pageMetricsKey = `${pageMetrics.width}|${pageMetrics.height}|${pageMetrics.inset}|${pageMetrics.fontSize}|${pageMetrics.lineHeight}|${pageMetrics.fontFamily}`;
   const calculatedPageSlices = useMemo(() => {
     if (settings.pageLayout !== "double") return [];
-    if (isComposing && stablePageSlicesRef.current.length > 0) return stablePageSlicesRef.current;
+    if (isComposing && stablePageSlicesRef.current.length > 0)
+      return stablePageSlicesRef.current;
 
     const cached = pageCacheRef.current;
-    if (cached.metricsKey === pageMetricsKey && cached.text === content) return cached.pages;
+    if (cached.metricsKey === pageMetricsKey && cached.text === content)
+      return cached.pages;
     const pendingEdit = pendingPageEditRef.current;
     if (
       cached.metricsKey === pageMetricsKey &&
@@ -588,16 +830,28 @@ export function WritingEditor({
       pendingEdit?.oldText === cached.text &&
       pendingEdit.newText === content
     ) {
-      return repaginateAfterEdit(content, pageMetrics, cached.text, cached.pages, pendingEdit);
+      return repaginateAfterEdit(
+        content,
+        pageMetrics,
+        cached.text,
+        cached.pages,
+        pendingEdit,
+      );
     }
     return paginateText(content, pageMetrics);
   }, [settings.pageLayout, content, pageMetrics, pageMetricsKey, isComposing]);
   if (!isComposing && settings.pageLayout === "double") {
     stablePageSlicesRef.current = calculatedPageSlices;
-    pageCacheRef.current = { text: content, metricsKey: pageMetricsKey, pages: calculatedPageSlices };
+    pageCacheRef.current = {
+      text: content,
+      metricsKey: pageMetricsKey,
+      pages: calculatedPageSlices,
+    };
   }
   const pageSlices =
-    settings.pageLayout === "double" && isComposing && stablePageSlicesRef.current.length > 0
+    settings.pageLayout === "double" &&
+    isComposing &&
+    stablePageSlicesRef.current.length > 0
       ? stablePageSlicesRef.current
       : calculatedPageSlices;
   const pageSpreads = useMemo(() => spreadPages(pageSlices), [pageSlices]);
@@ -608,7 +862,10 @@ export function WritingEditor({
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         resizeTimer = null;
-        setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+        setViewportSize({
+          width: window.innerWidth,
+          height: window.innerHeight,
+        });
       }, 120);
     };
     window.addEventListener("resize", handleResize);
@@ -622,33 +879,48 @@ export function WritingEditor({
     const editor = pagedEditorRef.current;
     if (!editor || settings.pageLayout !== "double" || isComposing) return;
 
+    let domChanged = false;
     let spreadNodes = Array.from(editor.children).filter(
-      (node): node is HTMLElement => node instanceof HTMLElement && node.classList.contains("paged-spread"),
+      (node): node is HTMLElement =>
+        node instanceof HTMLElement && node.classList.contains("paged-spread"),
     );
     const malformed = spreadNodes.length !== editor.children.length;
     if (malformed) {
+      domChanged = true;
       editor.replaceChildren();
       spreadNodes = [];
     }
 
-    for (let spreadIndex = 0; spreadIndex < pageSpreads.length; spreadIndex += 1) {
+    for (
+      let spreadIndex = 0;
+      spreadIndex < pageSpreads.length;
+      spreadIndex += 1
+    ) {
       const spread = pageSpreads[spreadIndex];
       let spreadNode = spreadNodes[spreadIndex];
       if (!spreadNode) {
+        domChanged = true;
         spreadNode = document.createElement("div");
         spreadNode.className = "paged-spread";
         editor.append(spreadNode);
         spreadNodes.push(spreadNode);
       } else if (editor.children[spreadIndex] !== spreadNode) {
+        domChanged = true;
         editor.insertBefore(spreadNode, editor.children[spreadIndex] ?? null);
       }
 
       const expectedPages = spread.length === 1 ? 2 : spread.length;
-      for (let pageInSpread = 0; pageInSpread < expectedPages; pageInSpread += 1) {
-        let pageNode = spreadNode.children[pageInSpread] as HTMLElement | undefined;
+      for (
+        let pageInSpread = 0;
+        pageInSpread < expectedPages;
+        pageInSpread += 1
+      ) {
+        let pageNode = spreadNode.children[pageInSpread] as
+          HTMLElement | undefined;
         const page = spread[pageInSpread];
         if (!page) {
           if (!pageNode || !pageNode.classList.contains("is-blank")) {
+            domChanged = true;
             const blank = document.createElement("div");
             blank.className = "paged-page is-blank";
             blank.contentEditable = "false";
@@ -659,44 +931,83 @@ export function WritingEditor({
         }
 
         if (!pageNode || pageNode.classList.contains("is-blank")) {
+          domChanged = true;
           pageNode = document.createElement("div");
           pageNode.className = "paged-page";
-          spreadNode.insertBefore(pageNode, spreadNode.children[pageInSpread] ?? null);
+          spreadNode.insertBefore(
+            pageNode,
+            spreadNode.children[pageInSpread] ?? null,
+          );
         }
-        if (Number(pageNode.dataset.pageStart) !== page.start) pageNode.dataset.pageStart = String(page.start);
-        if (Number(pageNode.dataset.pageEnd) !== page.end) pageNode.dataset.pageEnd = String(page.end);
+        if (Number(pageNode.dataset.pageStart) !== page.start) {
+          domChanged = true;
+          pageNode.dataset.pageStart = String(page.start);
+        }
+        if (Number(pageNode.dataset.pageEnd) !== page.end) {
+          domChanged = true;
+          pageNode.dataset.pageEnd = String(page.end);
+        }
         if (page.index === 0) {
-          pageNode.dataset.placeholder = "在这里开始写作。停顿片刻后，下一个词会出现在光标下方。";
+          pageNode.dataset.placeholder =
+            "在这里开始写作。停顿片刻后，下一个词会出现在光标下方。";
         } else {
           delete pageNode.dataset.placeholder;
         }
-        if (pageNode.textContent !== page.text) pageNode.textContent = page.text;
+        if (pageNode.textContent !== page.text) {
+          domChanged = true;
+          pageNode.textContent = page.text;
+        }
       }
-      while (spreadNode.children.length > expectedPages) spreadNode.lastElementChild?.remove();
+      while (spreadNode.children.length > expectedPages) {
+        domChanged = true;
+        spreadNode.lastElementChild?.remove();
+      }
     }
     while (spreadNodes.length > pageSpreads.length) {
+      domChanged = true;
       spreadNodes.pop()?.remove();
     }
-    if (document.activeElement === editor) setEditorSelection(selectionRef.current.start, selectionRef.current.end, editor);
-  }, [settings.pageLayout, pageSlices, pageSpreads, isComposing, content, selection.start, selection.end]);
+    // Selection-only renders must not write the saved offset back into the DOM:
+    // preserve the browser's native caret movement across page boundaries.
+    if (domChanged && document.activeElement === editor)
+      setEditorSelection(
+        selectionRef.current.start,
+        selectionRef.current.end,
+        editor,
+      );
+  }, [
+    settings.pageLayout,
+    pageSlices,
+    pageSpreads,
+    isComposing,
+    content,
+    selection.start,
+    selection.end,
+    setEditorSelection,
+  ]);
 
   // 打开文稿时恢复上次光标；切换编辑面时沿用当前的全局文本偏移。
   // 常规首个请求由 handleSurfaceFocus 发起；教程候选页另有下方一次性快速挂载兜底。
   useLayoutEffect(() => {
     const editor = currentEditor();
     if (!editor) return;
-    setEditorSelection(selectionRef.current.start, selectionRef.current.end, editor);
+    setEditorSelection(
+      selectionRef.current.start,
+      selectionRef.current.end,
+      editor,
+    );
     editor.scrollTop = editor.scrollHeight;
     editor.focus();
     // 浏览器正常会同步触发 onFocus；若宿主没有触发，就调用同一个处理器兜底。
     // 教程专用挂载请求也走相同的候选调度/provider，不绕过正式请求实现。
-    if (!editorFocusedRef.current) handleSurfaceFocus(editor);
-  }, [settings.pageLayout]);
+    if (!editorFocusedRef.current) handleSurfaceFocusRef.current(editor);
+  }, [settings.pageLayout, currentEditor, setEditorSelection]);
 
   // 教程候选首屏单独做一次挂载兜底：同步派发快速请求，不等 renderer 的 backendStatus 缓存。
   // 主进程会检查真实后端状态；初始焦点/选区同步不再另起请求取消这条挂载请求。
   useLayoutEffect(() => {
-    if (!mountCandidateFallback || mountCandidateFallbackStartedRef.current) return;
+    if (!mountCandidateFallback || mountCandidateFallbackStartedRef.current)
+      return;
     mountCandidateFallbackStartedRef.current = true;
     const text = contentRef.current;
     const range = selectionRef.current;
@@ -706,7 +1017,12 @@ export function WritingEditor({
   }, [mountCandidateFallback]);
 
   /** 显示一条会自动消失的提示：apply 立即执行，ms 后执行 clear；同名提示会重置计时。 */
-  function flash(key: string, apply: () => void, clear: () => void, ms = NOTICE_MS) {
+  function flash(
+    key: string,
+    apply: () => void,
+    clear: () => void,
+    ms = NOTICE_MS,
+  ) {
     const timers = flashTimersRef.current;
     const existing = timers.get(key);
     if (existing !== undefined) window.clearTimeout(existing);
@@ -726,7 +1042,14 @@ export function WritingEditor({
 
   /** 用 ref 里的最新状态拼 PromptBuilder 入参，可以安全地在异步回调里调用。 */
   function currentArgs(text: string, caret: number): BuildPromptArgs {
-    return promptArgsFor(text, caret, contextRef.current, settingsRef.current, windowStartRef.current, profileRef.current);
+    return promptArgsFor(
+      text,
+      caret,
+      contextRef.current,
+      settingsRef.current,
+      windowStartRef.current,
+      profileRef.current,
+    );
   }
 
   /** 拼一次 prompt。人物与设定已不参与拼接，所以不用再「先算命中、变了再重拼一次」。 */
@@ -739,19 +1062,38 @@ export function WritingEditor({
    * 用途：面板显示当前模式与正文字数、状态栏模式标签、锚点装饰位置。
    */
   const promptPreview = useMemo(
-    () => buildPrompt(promptArgsFor(content, selection.start, context, settings, windowStart, backend.profile)),
+    () =>
+      buildPrompt(
+        promptArgsFor(
+          content,
+          selection.start,
+          context,
+          settings,
+          windowStart,
+          backend.profile,
+        ),
+      ),
     [content, selection.start, context, settings, windowStart, backend.profile],
   );
 
   // 本窗口命中的卡片名字：纯派生值（只做面板展示与本地统计，不进提示词，也就不需要黏性缓存来保护 KV）。
   const hits = useMemo(
-    () => findMaterialHits(materials, content, promptPreview.bodyStart, promptPreview.bodyEnd),
+    () =>
+      findMaterialHits(
+        materials,
+        content,
+        promptPreview.bodyStart,
+        promptPreview.bodyEnd,
+      ),
     [materials, content, promptPreview.bodyStart, promptPreview.bodyEnd],
   );
 
   /* ── 章节 ── */
   const chapterIndex = useMemo(() => parseChapters(content), [content]);
-  const currentChapter = useMemo(() => chapterAt(chapterIndex, selection.start), [chapterIndex, selection.start]);
+  const currentChapter = useMemo(
+    () => chapterAt(chapterIndex, selection.start),
+    [chapterIndex, selection.start],
+  );
 
   /* ════════════════════════════════════════════════════════════════
      B. 滑动窗口 + 锚点硬上限
@@ -770,7 +1112,10 @@ export function WritingEditor({
     const result = advanceSlidingWindow(
       text,
       caret,
-      { start: windowStartRef.current, writtenSinceUpdate: writtenSinceUpdateRef.current },
+      {
+        start: windowStartRef.current,
+        writtenSinceUpdate: writtenSinceUpdateRef.current,
+      },
       // 滑窗有自己的 maxBodyLen；锚点正文的硬上限只用于锚点模式，不与滑窗混用。
       slidingWindowMaxBodyLen(args),
       s.windowAdvanceMinChars,
@@ -782,7 +1127,12 @@ export function WritingEditor({
     writtenSinceUpdateRef.current = result.state.writtenSinceUpdate;
 
     const notice = result.notice;
-    if (notice) flash("window", () => setWindowNotice(notice), () => setWindowNotice(null));
+    if (notice)
+      flash(
+        "window",
+        () => setWindowNotice(notice),
+        () => setWindowNotice(null),
+      );
   }
 
   /* ════════════════════════════════════════════════════════════════
@@ -808,7 +1158,10 @@ export function WritingEditor({
 
   /** 当前页的候选 → 展开项（按全局序号存结果，翻页不串）。 */
   function currentPageItems(): ExpandItem[] {
-    return visibleCandidates.map((candidate, index) => ({ index: page * pageSize + index, text: candidate.text }));
+    return visibleCandidates.map((candidate, index) => ({
+      index: page * pageSize + index,
+      text: candidate.text,
+    }));
   }
 
   /** 开始一轮展开：提示词就是候选那一份（前缀全部命中缓存），逐行解码。 */
@@ -828,14 +1181,27 @@ export function WritingEditor({
     const s = settingsRef.current;
     if (!s.expandEnabled || !s.expandAuto || hideActiveRef.current) return;
     const text = contentRef.current;
-    const caret = selectionRef.current.start;
+    const range = selectionRef.current;
+    if (!s.expandAlways && !isAutoExpansionBoundary(text, range.end)) return;
     const elapsed = performance.now() - lastActivityRef.current;
     const delay = Math.max(60, s.expandIdleMs - elapsed);
     expandTimerRef.current = window.setTimeout(() => {
       expandTimerRef.current = null;
       if (compositionRef.current || hideActiveRef.current) return;
-      if (contentRef.current !== text || selectionRef.current.start !== caret) return;
-      if (performance.now() - lastActivityRef.current < s.expandIdleMs - 60) return;
+      const currentRange = selectionRef.current;
+      if (
+        contentRef.current !== text ||
+        currentRange.start !== range.start ||
+        currentRange.end !== range.end
+      )
+        return;
+      if (performance.now() - lastActivityRef.current < s.expandIdleMs - 60)
+        return;
+      if (
+        !settingsRef.current.expandAlways &&
+        !isAutoExpansionBoundary(contentRef.current, currentRange.end)
+      )
+        return;
       startExpansion(pageItemsRef.current);
     }, delay);
   }
@@ -853,9 +1219,16 @@ export function WritingEditor({
   }
 
   /** 真正发出一次请求（由 scheduler 调用）。 */
-  async function runJob(job: CandidateJob, controller: AbortController): Promise<void> {
+  async function runJob(
+    job: CandidateJob,
+    controller: AbortController,
+  ): Promise<void> {
     // 后端没就绪时不发请求，避免快速模式下每个按键都撞一次错误。
-    if (!job.mountFallback && !candidateSource.isDemo && backendStatusRef.current !== "ready") {
+    if (
+      !job.mountFallback &&
+      !candidateSource.isDemo &&
+      backendStatusRef.current !== "ready"
+    ) {
       setCandidateLoading(false);
       setCandidateList([]);
       setCandidateError("本地模型尚未就绪，候选暂停。");
@@ -876,11 +1249,19 @@ export function WritingEditor({
     const prefill = built.prompt.length - shared;
     setPrefillChars(prefill);
     if (lastPromptRef.current.length > 0 && prefill > REBUILD_HINT_CHARS) {
-      const seconds = estimatePrefillSeconds(prefill, backend.prefillTokensPerSecond);
+      const seconds = estimatePrefillSeconds(
+        prefill,
+        backend.prefillTokensPerSecond,
+      );
       // 只有预计耗时超过设置里的阈值才打扰作者；几百毫秒的重算对体验无感。
       if (seconds >= settingsRef.current.prefillHintSeconds) {
         const message = `上下文变化较大，模型正在重新读入约 ${prefill} 字，预计${formatEta(seconds)}`;
-        flash("rebuild", () => setRebuildHint(message), () => setRebuildHint(null), Math.max(2600, seconds * 1000));
+        flash(
+          "rebuild",
+          () => setRebuildHint(message),
+          () => setRebuildHint(null),
+          Math.max(2600, seconds * 1000),
+        );
       }
     }
     lastPromptRef.current = built.prompt;
@@ -908,7 +1289,11 @@ export function WritingEditor({
         setCandidateLoading(false);
         return;
       }
-      if (contentRef.current !== job.text || selectionRef.current.start !== job.range.start) {
+      if (
+        contentRef.current !== job.text ||
+        selectionRef.current.start !== job.range.start ||
+        selectionRef.current.end !== job.range.end
+      ) {
         setCandidateLoading(false);
         return;
       }
@@ -924,7 +1309,8 @@ export function WritingEditor({
       // ── EOS 弱提醒：连续命中 eosThreshold 次才弹，关掉过一次就本片段内不再弹 ──
       if (eosHit) {
         eosCounterRef.current += 1;
-        if (eosCounterRef.current >= s.eosThreshold && !eosDismissedRef.current) setToastVisible(true);
+        if (eosCounterRef.current >= s.eosThreshold && !eosDismissedRef.current)
+          setToastVisible(true);
       } else {
         eosCounterRef.current = 0;
       }
@@ -964,7 +1350,9 @@ export function WritingEditor({
       }
       setCandidateLoading(false);
       setCandidateList([]);
-      setCandidateError(error instanceof Error ? error.message : "候选请求失败，请稍后再试。");
+      setCandidateError(
+        error instanceof Error ? error.message : "候选请求失败，请稍后再试。",
+      );
       setCandidateErrorRequestId(failureRequestId);
       setCandidateOpen(true);
     }
@@ -974,7 +1362,7 @@ export function WritingEditor({
   /**
    * 排程一次候选查询。
    *   普通模式：清空并隐藏浮层 → 等待 triggerDelay → 入队。作者继续打字会重新计时。
-   *   快速模式：浮层常驻、零延迟；旧候选保留并半透明，直到新结果替换它，避免闪烁。
+   *   快速模式：浮层常驻、零延迟；清掉旧位置候选并显示加载状态，避免旧结果跟随新光标。
    */
   function scheduleCandidates(
     text: string,
@@ -1003,6 +1391,9 @@ export function WritingEditor({
     if (quick) {
       setCandidateOpen(true);
       setCandidateLoading(true);
+      // 光标或正文快照已变更：旧候选不能挂到新光标旁，等待当前快照的结果。
+      setCandidateList([]);
+      setGlobalIndex(0);
     } else {
       setCandidateOpen(false);
       setCandidateList([]);
@@ -1010,7 +1401,10 @@ export function WritingEditor({
       setCandidateLoading(false);
     }
 
-    scheduler.schedule({ text, range, quick, mountFallback }, quick ? 0 : settingsRef.current.triggerDelay);
+    scheduler.schedule(
+      { text, range, quick, mountFallback },
+      quick ? 0 : settingsRef.current.triggerDelay,
+    );
   }
 
   /* ════════════════════════════════════════════════════════════════
@@ -1024,7 +1418,11 @@ export function WritingEditor({
   /**
    * @param mapOffset 程序化改动（分章 / 重编号 / 改名）给出的精确偏移映射；没有就用 diff 区间 + 指纹推断。
    */
-  function setEditorDocument(nextText: string, nextSelection: SelectionRange, mapOffset?: (offset: number) => number) {
+  function setEditorDocument(
+    nextText: string,
+    nextSelection: SelectionRange,
+    mapOffset?: (offset: number) => number,
+  ) {
     const previousText = contentRef.current;
 
     if (previousText !== nextText) {
@@ -1037,8 +1435,15 @@ export function WritingEditor({
         previousPageEdit.newText === previousText
           ? cachedText
           : previousText;
-      const pageSpan = pageEditBase === previousText ? span : diffEditSpan(pageEditBase, nextText);
-      pendingPageEditRef.current = { oldText: pageEditBase, newText: nextText, changeStart: pageSpan.changeStart };
+      const pageSpan =
+        pageEditBase === previousText
+          ? span
+          : diffEditSpan(pageEditBase, nextText);
+      pendingPageEditRef.current = {
+        oldText: pageEditBase,
+        newText: nextText,
+        changeStart: pageSpan.changeStart,
+      };
       updateChapterIndexForEdit(previousText, nextText, span);
       characterCountRef.current += countCharsDelta(
         previousText,
@@ -1053,20 +1458,34 @@ export function WritingEditor({
       const segments = contextRef.current.outlineSegments;
       if (segments.length > 0) {
         const result = mapOffset
-          ? { segments: remapSegments(segments, nextText, mapOffset), changed: true, notice: null }
+          ? {
+              segments: remapSegments(segments, nextText, mapOffset),
+              changed: true,
+              notice: null,
+            }
           : mapSegmentsThroughEdit(segments, nextText, span);
         if (result.changed) {
-          contextRef.current = { ...contextRef.current, outlineSegments: result.segments }; // 立即同步，供本次后续逻辑使用
+          contextRef.current = {
+            ...contextRef.current,
+            outlineSegments: result.segments,
+          }; // 立即同步，供本次后续逻辑使用
           setContext((prev) => ({ ...prev, outlineSegments: result.segments }));
         }
         const notice = result.notice;
-        if (notice) flash("anchor", () => setAnchorNotice(notice), () => setAnchorNotice(null));
+        if (notice)
+          flash(
+            "anchor",
+            () => setAnchorNotice(notice),
+            () => setAnchorNotice(null),
+          );
       }
 
       // ② 滑动窗口左边界跟着平移（并保持段落对齐）
       const mappedWindow = paragraphStartAt(
         nextText,
-        mapOffset ? mapOffset(windowStartRef.current) : mapOffsetThroughEdit(windowStartRef.current, span),
+        mapOffset
+          ? mapOffset(windowStartRef.current)
+          : mapOffsetThroughEdit(windowStartRef.current, span),
       );
       if (mappedWindow !== windowStartRef.current) {
         windowStartRef.current = mappedWindow;
@@ -1075,7 +1494,13 @@ export function WritingEditor({
       if (span.delta > 0) writtenSinceUpdateRef.current += span.delta;
 
       // ③ 纠错标记随编辑平移（被改到的直接消失）；章节等程序化改动使用精确的组合映射。
-      proofreader.onEdit(span, mapOffset ? { oldText: previousText, newText: nextText, mapOffset } : undefined);
+      proofreader.onEdit(
+        span,
+        mapOffset
+          ? { oldText: previousText, newText: nextText, mapOffset }
+          : undefined,
+        previousText,
+      );
     }
 
     contentRef.current = nextText;
@@ -1114,14 +1539,20 @@ export function WritingEditor({
   }
 
   function restoreSnapshot(snapshot: EditorSnapshot) {
-    setEditorDocument(snapshot.text, { start: snapshot.start, end: snapshot.end });
+    setEditorDocument(snapshot.text, {
+      start: snapshot.start,
+      end: snapshot.end,
+    });
     cancelCandidateWork();
     window.requestAnimationFrame(() => {
       const editor = currentEditor();
       if (!editor) return;
       editor.focus();
       setEditorSelection(snapshot.start, snapshot.end, editor);
-      scheduleCandidates(snapshot.text, { start: snapshot.start, end: snapshot.end });
+      scheduleCandidates(snapshot.text, {
+        start: snapshot.start,
+        end: snapshot.end,
+      });
     });
   }
 
@@ -1189,13 +1620,24 @@ export function WritingEditor({
       void api
         .saveDocumentAs(payload)
         .then((result) => {
-          if (result) setFileBanner({ kind: "info", text: "已导出一份 TXT 副本；文库中当前文稿的保存位置不变。" });
+          if (result)
+            setFileBanner({
+              kind: "info",
+              text: "已导出一份 TXT 副本；文库中当前文稿的保存位置不变。",
+            });
         })
-        .catch(() => setFileBanner({ kind: "error", text: "导出失败，请重试。文库中的原稿未被改动。" }));
+        .catch(() =>
+          setFileBanner({
+            kind: "error",
+            text: "导出失败，请重试。文库中的原稿未被改动。",
+          }),
+        );
       return;
     }
 
-    const blob = new Blob([payload.content], { type: "text/plain;charset=utf-8" });
+    const blob = new Blob([payload.content], {
+      type: "text/plain;charset=utf-8",
+    });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1204,7 +1646,10 @@ export function WritingEditor({
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setFileBanner({ kind: "info", text: "已下载 TXT 副本；文库中的原稿仍在浏览器本地。" });
+    setFileBanner({
+      kind: "info",
+      text: "已下载 TXT 副本；文库中的原稿仍在浏览器本地。",
+    });
   }
 
   /** 返回首页前确保最新正文与 .writer.json 都保存成功，失败则留在编辑器。 */
@@ -1214,7 +1659,10 @@ export function WritingEditor({
     closeCandidates();
     const succeeded = await performSave();
     if (!succeeded) {
-      setFileBanner({ kind: "error", text: "保存失败，已留在编辑器。请先保存或导出 TXT 副本再重试。" });
+      setFileBanner({
+        kind: "error",
+        text: "保存失败，已留在编辑器。请先保存或导出 TXT 副本再重试。",
+      });
       setReturning(false);
       return;
     }
@@ -1228,14 +1676,20 @@ export function WritingEditor({
     closeCandidates();
     const succeeded = await performSave();
     if (!succeeded) {
-      setFileBanner({ kind: "error", text: "保存失败，已留在当前卷。请先保存或导出 TXT 副本再重试。" });
+      setFileBanner({
+        kind: "error",
+        text: "保存失败，已留在当前卷。请先保存或导出 TXT 副本再重试。",
+      });
       setReturning(false);
       return;
     }
     try {
       await next();
     } catch (error) {
-      setFileBanner({ kind: "error", text: error instanceof Error ? error.message : "操作失败" });
+      setFileBanner({
+        kind: "error",
+        text: error instanceof Error ? error.message : "操作失败",
+      });
       setReturning(false);
     }
   }
@@ -1258,6 +1712,19 @@ export function WritingEditor({
   function handleCompositionStart() {
     compositionRef.current = true;
     setIsComposing(true);
+    // 若输入法在 Space 按压期间开始组字，IME 接管该次按压：取消隐藏计时，
+    // 后续 keyup 不再补空格，避免合成提交与手动插入各写一次。
+    if (settingsRef.current.hideKey === "Space" && spacePressRef.current) {
+      spacePressRef.current.imeOwned = true;
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      if (hideActiveRef.current) {
+        hideActiveRef.current = false;
+        setHoldFaded(false);
+      }
+    }
     if (settingsRef.current.keepPopover) {
       // 只停掉计时器和在飞请求；保留已有候选，由浮层自己淡化。
       cancelCandidateWork();
@@ -1300,10 +1767,16 @@ export function WritingEditor({
   const pageSize = settings.candidateCount;
   const pageCount = Math.max(1, Math.ceil(candidateList.length / pageSize));
   const page = Math.min(Math.floor(globalIndex / pageSize), pageCount - 1);
-  const visibleCandidates = candidateList.slice(page * pageSize, page * pageSize + pageSize);
+  const visibleCandidates = candidateList.slice(
+    page * pageSize,
+    page * pageSize + pageSize,
+  );
   const localIndex = globalIndex - page * pageSize;
   useLayoutEffect(() => {
-    pageItemsRef.current = visibleCandidates.map((candidate, index) => ({ index: page * pageSize + index, text: candidate.text }));
+    pageItemsRef.current = visibleCandidates.map((candidate, index) => ({
+      index: page * pageSize + index,
+      text: candidate.text,
+    }));
   });
 
   /** 在当前光标处插入一个候选词（整体作为一次可撤销操作）。 */
@@ -1311,7 +1784,8 @@ export function WritingEditor({
     onTaskEvent?.("candidate-accepted");
     const range = selectionRef.current;
     const current = contentRef.current;
-    const nextText = current.slice(0, range.start) + text + current.slice(range.end);
+    const nextText =
+      current.slice(0, range.start) + text + current.slice(range.end);
     const caret = range.start + text.length;
     // 插入后立即收起；程序化编辑在光标落位后重新排程，普通模式等待延迟，快速模式零延迟。
     applyProgrammaticEdit(nextText, { start: caret, end: caret }, "candidate");
@@ -1370,7 +1844,8 @@ export function WritingEditor({
 
   /** 启动「长按隐藏浮窗」的计时（只启动一次，按键自动重复时不重复启动）。 */
   function startHideTimer(repeat: boolean) {
-    if (repeat || hideTimerRef.current !== null || hideActiveRef.current) return;
+    if (repeat || hideTimerRef.current !== null || hideActiveRef.current)
+      return;
     hideTimerRef.current = window.setTimeout(() => {
       hideTimerRef.current = null;
       hideActiveRef.current = true;
@@ -1397,29 +1872,58 @@ export function WritingEditor({
    */
   function handleEditorKeyDown(event: KeyboardEvent<HTMLElement>) {
     const s = settingsRef.current;
-    const noModifier = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+    const noModifier =
+      !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
     const ready = candidateList.length > 0 && !candidateLoading;
 
-    // ★★★ 最先拦截物理长按键：在任何 IME 状态、任何 native 读取之前先 preventDefault()。
-    //    只吞重复、不阻塞组字；短按字符在 keyup 补回，长按到点再启动计时器。
-    const isHideKey   = noModifier && matchesHoldKeyByCode(event, s.hideKey);
+    // 空格键专项校验：IME/229 或这次按压已被 IME 接管时，不进入隐藏键拦截；
+    // 没有候选浮窗时空格本来只是普通文本，交给浏览器/IME 原生输入，避免手动补写。
+    const isSpaceHideKey =
+      noModifier && s.hideKey === "Space" && event.code === "Space";
+    if (isSpaceHideKey) {
+      const native = event.nativeEvent;
+      if (!event.repeat || !spacePressRef.current)
+        spacePressRef.current = { imeOwned: false };
+      const spacePress = spacePressRef.current;
+      const imeActive =
+        compositionRef.current || native.isComposing || native.keyCode === 229;
+      if (spacePress?.imeOwned || imeActive) {
+        if (spacePress) spacePress.imeOwned = true;
+        releaseHold();
+        return;
+      }
+      if (!candidateOpen) return;
+    }
+
+    // Space 已在上方做 IME/普通输入校验；其余配置为长按键的物理键沿用原有拦截路径。
+    // 短按字符在 keyup 补回，长按到点再启动计时器。
+    const isHideKey = noModifier && matchesHoldKeyByCode(event, s.hideKey);
     const isExpandKey = noModifier && matchesHoldKeyByCode(event, s.expandKey);
 
     if (isHideKey || isExpandKey) {
-      event.preventDefault();  // 核心：吞掉浏览器原生重复，停住 "·" 狂产出
+      event.preventDefault(); // 核心：吞掉浏览器原生重复，停住 "·" 狂产出
     }
     if (isHideKey) {
       if (!candidateOpen) {
         insertHoldKeyChar(s.hideKey);
         return;
       }
-      if (!event.repeat && hideTimerRef.current === null && !hideActiveRef.current) {
+      if (
+        !event.repeat &&
+        hideTimerRef.current === null &&
+        !hideActiveRef.current
+      ) {
         startHideTimer(false);
       }
       return;
     }
     if (isExpandKey) {
-      if (ready && s.expandEnabled && !event.repeat && expandHoldTimerRef.current === null) {
+      if (
+        ready &&
+        s.expandEnabled &&
+        !event.repeat &&
+        expandHoldTimerRef.current === null
+      ) {
         const items = currentPageItems();
         expandHoldTimerRef.current = window.setTimeout(() => {
           expandHoldTimerRef.current = null;
@@ -1433,19 +1937,28 @@ export function WritingEditor({
     const native = event.nativeEvent;
 
     if (isHideKey) {
-      event.preventDefault();  // 吞掉重复，停住 "·" 狂产出
+      event.preventDefault(); // 吞掉重复，停住 "·" 狂产出
       if (!candidateOpen) {
         insertHoldKeyChar(s.hideKey);
         return;
       }
-      if (!event.repeat && hideTimerRef.current === null && !hideActiveRef.current) {
+      if (
+        !event.repeat &&
+        hideTimerRef.current === null &&
+        !hideActiveRef.current
+      ) {
         startHideTimer(false);
       }
       return;
     }
     if (isExpandKey) {
-      event.preventDefault();  // 吞掉重复，停住 "·" 狂产出
-      if (ready && s.expandEnabled && !event.repeat && expandHoldTimerRef.current === null) {
+      event.preventDefault(); // 吞掉重复，停住 "·" 狂产出
+      if (
+        ready &&
+        s.expandEnabled &&
+        !event.repeat &&
+        expandHoldTimerRef.current === null
+      ) {
         const items = currentPageItems();
         expandHoldTimerRef.current = window.setTimeout(() => {
           expandHoldTimerRef.current = null;
@@ -1458,12 +1971,25 @@ export function WritingEditor({
 
     // ① IME 守卫：组字期间一律不拦截（长按键已在上面处理完毕）。
     //    兜底：极端情况下 keydown 没拦住，这里再防一次物理长按键的重复。
-    if (compositionRef.current || native.isComposing || native.keyCode === 229) {
-      if (noModifier && (matchesHoldKeyByCode(event, s.hideKey) || matchesHoldKeyByCode(event, s.expandKey))) {
+    if (
+      compositionRef.current ||
+      native.isComposing ||
+      native.keyCode === 229
+    ) {
+      if (
+        noModifier &&
+        (matchesHoldKeyByCode(event, s.hideKey) ||
+          matchesHoldKeyByCode(event, s.expandKey))
+      ) {
         event.preventDefault();
       }
       return;
     }
+
+    // 上键跨双页边界必须先于淡化态短路处理：用户通常正是按住隐藏键
+    // 淡化候选浮窗后继续编辑；淡化只让出浮窗，不应改变编辑器的方向键导航。
+    if (settings.pageLayout === "double" && moveAcrossPageBoundary(event))
+      return;
 
     // ② 淡化中：浮窗淡到「浮窗淡化透明度」并让出鼠标，也不吃任何按键；
     //    只把这个键自己的自动重复吞掉（长按空格不该打出一串空格）。
@@ -1524,7 +2050,10 @@ export function WritingEditor({
       else if (expander.running) return;
       const items = candidateList
         .slice(nextPage * pageSize, (nextPage + 1) * pageSize)
-        .map((candidate, index) => ({ index: nextPage * pageSize + index, text: candidate.text }));
+        .map((candidate, index) => ({
+          index: nextPage * pageSize + index,
+          text: candidate.text,
+        }));
       if (expander.hasPending(items)) armIdleExpansion();
     };
     if (event.key === "PageDown") {
@@ -1541,7 +2070,10 @@ export function WritingEditor({
       noteBrowsing(next);
       return;
     }
-    if (candidateList.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+    if (
+      candidateList.length > 0 &&
+      (event.key === "ArrowDown" || event.key === "ArrowUp")
+    ) {
       event.preventDefault();
       const direction = event.key === "ArrowDown" ? 1 : -1;
       let next = globalIndex + direction;
@@ -1566,7 +2098,13 @@ export function WritingEditor({
       if (!event.repeat) sampleCandidate();
       return;
     }
-    if (ready && !event.altKey && !event.ctrlKey && !event.metaKey && /^[1-9]$/.test(event.key)) {
+    if (
+      ready &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      /^[1-9]$/.test(event.key)
+    ) {
       const indexInPage = Number(event.key) - 1;
       if (visibleCandidates[indexInPage]) {
         event.preventDefault();
@@ -1578,7 +2116,16 @@ export function WritingEditor({
   /** keyup：长按键松开。计时器还没到点 = 短按 → 把这个键本身补进正文；已到点 = 长按，什么都不补。 */
   function handleEditorKeyUp(event: KeyboardEvent<HTMLElement>) {
     const s = settingsRef.current;
-    const sampleReady = candidateOpen && !candidateLoading && candidateList.length > 0;
+    if (event.code === "Space" && spacePressRef.current) {
+      const spacePress = spacePressRef.current;
+      spacePressRef.current = null;
+      if (spacePress.imeOwned) {
+        releaseHold();
+        return;
+      }
+    }
+    const sampleReady =
+      candidateOpen && !candidateLoading && candidateList.length > 0;
     if (matchesHoldKeyByCode(event, s.hideKey)) {
       const shortPress = hideTimerRef.current !== null;
       releaseHold();
@@ -1590,7 +2137,11 @@ export function WritingEditor({
       }
       return;
     }
-    if (!matchesHoldKeyByCode(event, s.expandKey) || expandHoldTimerRef.current === null) return;
+    if (
+      !matchesHoldKeyByCode(event, s.expandKey) ||
+      expandHoldTimerRef.current === null
+    )
+      return;
     window.clearTimeout(expandHoldTimerRef.current);
     expandHoldTimerRef.current = null;
     if (!compositionRef.current) {
@@ -1600,7 +2151,11 @@ export function WritingEditor({
     }
   }
 
-  function commitEditorInput(nextText: string, nextSelection: SelectionRange, inputType: string) {
+  function commitEditorInput(
+    nextText: string,
+    nextSelection: SelectionRange,
+    inputType: string,
+  ) {
     history.record(inputType.startsWith("delete") ? "delete" : "typing", true);
     setEditorDocument(nextText, nextSelection);
     if (!compositionRef.current) scheduleCandidates(nextText, nextSelection);
@@ -1608,7 +2163,11 @@ export function WritingEditor({
 
   function handleEditorChange(event: ChangeEvent<HTMLTextAreaElement>) {
     const editor = event.currentTarget;
-    commitEditorInput(editor.value, { start: editor.selectionStart, end: editor.selectionEnd }, (event.nativeEvent as InputEvent).inputType ?? "");
+    commitEditorInput(
+      editor.value,
+      { start: editor.selectionStart, end: editor.selectionEnd },
+      (event.nativeEvent as InputEvent).inputType ?? "",
+    );
   }
 
   function handlePagedEditorInput(event: FormEvent<HTMLDivElement>) {
@@ -1619,13 +2178,16 @@ export function WritingEditor({
     commitEditorInput(nextText, nextSelection, nativeEvent.inputType ?? "");
   }
 
-  function isMountCandidateSnapshot(text: string, range: SelectionRange): boolean {
+  function isMountCandidateSnapshot(
+    text: string,
+    range: SelectionRange,
+  ): boolean {
     const snapshot = mountCandidateFallbackSnapshotRef.current;
     return Boolean(
       snapshot &&
-        snapshot.text === text &&
-        snapshot.range.start === range.start &&
-        snapshot.range.end === range.end,
+      snapshot.text === text &&
+      snapshot.range.start === range.start &&
+      snapshot.range.end === range.end,
     );
   }
 
@@ -1638,11 +2200,18 @@ export function WritingEditor({
     setSelection(range);
     syncWindow(contentRef.current, range.start);
     // 教程首屏先交给独立挂载兜底；同一光标的 focus/恢复焦点不取消或重发它。
-    if (mountCandidateFallback && (!mountCandidateFallbackStartedRef.current || isMountCandidateSnapshot(contentRef.current, range))) {
+    if (
+      mountCandidateFallback &&
+      (!mountCandidateFallbackStartedRef.current ||
+        isMountCandidateSnapshot(contentRef.current, range))
+    ) {
       return;
     }
     scheduleCandidates(contentRef.current, range);
   }
+  // The layout effect should run only when the editing surface changes; keep its
+  // focus handler fresh without making it a per-render dependency.
+  handleSurfaceFocusRef.current = handleSurfaceFocus;
 
   function handleSurfaceBlur() {
     editorFocusedRef.current = false;
@@ -1662,11 +2231,192 @@ export function WritingEditor({
     syncWindow(contentRef.current, next.start);
     if (compositionRef.current) return;
     // 初次 mount 的 DOM 选区同步，以及恢复焦点后落在同一选区，都不应撤销兜底请求。
-    if (mountCandidateFallback && (!mountCandidateFallbackStartedRef.current || isMountCandidateSnapshot(contentRef.current, next))) {
+    if (
+      mountCandidateFallback &&
+      (!mountCandidateFallbackStartedRef.current ||
+        isMountCandidateSnapshot(contentRef.current, next))
+    ) {
       return;
     }
     scheduleCandidates(contentRef.current, next);
   }
+
+  /**
+   * 双页的纸张彼此独立，原生上下键跨页时可能跳到 spread 容器边界，
+   * 或丢失横向目标列。只在当前页首/末行接管跨页的一步，其余交给浏览器。
+   */
+  function moveAcrossPageBoundary(event: KeyboardEvent<HTMLElement>): boolean {
+    const isUp = event.key === "ArrowUp";
+    const isDown = event.key === "ArrowDown";
+    if (
+      (!isUp && !isDown) ||
+      event.shiftKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return false;
+    const editor = pagedEditorRef.current;
+    const nativeSelection = document.getSelection();
+    if (!editor || !nativeSelection?.isCollapsed || !nativeSelection.anchorNode)
+      return false;
+
+    const anchorElement =
+      nativeSelection.anchorNode instanceof Element
+        ? nativeSelection.anchorNode
+        : nativeSelection.anchorNode.parentElement;
+    const currentPageElement =
+      anchorElement?.closest<HTMLElement>("[data-page-start][data-page-end]") ??
+      null;
+    if (!currentPageElement || !editor.contains(currentPageElement))
+      return false;
+
+    const pageElements = Array.from(
+      editor.querySelectorAll<HTMLElement>("[data-page-start][data-page-end]"),
+    );
+    const pageIndex = pageElements.indexOf(currentPageElement);
+    const targetPageIndex = pageIndex + (isUp ? -1 : 1);
+    if (targetPageIndex < 0 || targetPageIndex >= pageSlices.length)
+      return false;
+    const currentRange = currentEditorSelection(editor);
+    if (currentRange.start !== currentRange.end) return false;
+
+    const caretPoint = editableCaretPoint(editor, currentRange.start);
+    if (!caretPoint) return false;
+    const pageBounds = currentPageElement.getBoundingClientRect();
+    const style = window.getComputedStyle(currentPageElement);
+    const fontSize = Number.parseFloat(style.fontSize) || settings.fontSize;
+    const lineHeightValue = Number.parseFloat(style.lineHeight);
+    const lineHeight =
+      Number.isFinite(lineHeightValue) && lineHeightValue > 0
+        ? style.lineHeight.endsWith("px")
+          ? lineHeightValue
+          : lineHeightValue * fontSize
+        : fontSize * 1.82;
+    const scale =
+      currentPageElement.offsetHeight > 0
+        ? pageBounds.height / currentPageElement.offsetHeight
+        : 1;
+
+    const findLineRect = (
+      page: HTMLElement,
+      fromEnd: boolean,
+    ): DOMRect | null => {
+      const nodes: Text[] = [];
+      const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+      const nodeIndexes = fromEnd
+        ? nodes.map((_, index) => nodes.length - 1 - index)
+        : nodes.map((_, index) => index);
+      for (const nodeIndex of nodeIndexes) {
+        const textNode = nodes[nodeIndex];
+        const offsets = fromEnd
+          ? Array.from(
+              { length: textNode.data.length },
+              (_, index) => textNode.data.length - 1 - index,
+            )
+          : Array.from({ length: textNode.data.length }, (_, index) => index);
+        for (const offset of offsets) {
+          if (textNode.data[offset] === "\n" || textNode.data[offset] === "\r")
+            continue;
+          const range = document.createRange();
+          range.setStart(textNode, offset);
+          range.setEnd(textNode, offset + 1);
+          const rect = range.getBoundingClientRect();
+          if (rect.height > 0) return rect;
+        }
+      }
+      return null;
+    };
+
+    if (isUp) {
+      const firstLineBottom =
+        pageBounds.top +
+        ((Number.parseFloat(style.borderTopWidth) || 0) +
+          (Number.parseFloat(style.paddingTop) || 0) +
+          lineHeight * 0.65) *
+          scale;
+      if (caretPoint.top > firstLineBottom) return false;
+    } else {
+      const currentLastLine = findLineRect(currentPageElement, true);
+      if (!currentLastLine || caretPoint.top < currentLastLine.top - 1)
+        return false;
+    }
+
+    const targetPageElement = pageElements[targetPageIndex];
+    const targetLine = findLineRect(targetPageElement, isUp);
+    const targetBounds = targetPageElement.getBoundingClientRect();
+    // 双页中前后页通常分列在屏幕两侧；用页内相对横坐标，而不是把当前页
+    // 的屏幕 x 原样投到另一栏，否则会落在目标纸张之外并被夹到行首/行末。
+    const targetX = targetBounds.left + (caretPoint.left - pageBounds.left);
+    let target = targetLine
+      ? editableOffsetAtPoint(
+          editor,
+          targetX,
+          targetLine.top + targetLine.height / 2,
+          targetPageIndex,
+        )
+      : null;
+    if (target === null) {
+      const targetSlice = pageSlices[targetPageIndex];
+      target = isUp ? targetSlice.end : targetSlice.start;
+      if (isUp) {
+        while (
+          target > targetSlice.start &&
+          (contentRef.current[target - 1] === "\n" ||
+            contentRef.current[target - 1] === "\r")
+        )
+          target -= 1;
+      }
+    }
+
+    event.preventDefault();
+    setEditorSelection(target, target, editor, targetPageIndex);
+    const nextSelection = { start: target, end: target };
+    if (
+      selectionRef.current.start !== target ||
+      selectionRef.current.end !== target
+    ) {
+      handleSelectionChange(nextSelection);
+    } else {
+      lastActivityRef.current = performance.now();
+    }
+    window.requestAnimationFrame(() => popoverRef.current?.relayout());
+    return true;
+  }
+
+  // 浏览器的 selectionchange 是 textarea 与 contentEditable 共用的兜底入口：
+  // 鼠标拖选/点击、键盘移动以及编辑后浏览器重定位选区都归一到同一处理流程。
+  function syncSelectionFromActiveEditor() {
+    if (compositionRef.current) return;
+    const editor = currentEditor();
+    if (
+      !editor ||
+      (document.activeElement !== editor &&
+        !editor.contains(document.activeElement))
+    )
+      return;
+    handleSelectionChange(currentEditorSelection(editor));
+  }
+  selectionSyncRef.current = syncSelectionFromActiveEditor;
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      if (selectionSyncFrameRef.current !== null)
+        window.cancelAnimationFrame(selectionSyncFrameRef.current);
+      selectionSyncFrameRef.current = window.requestAnimationFrame(() => {
+        selectionSyncFrameRef.current = null;
+        selectionSyncRef.current();
+      });
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (selectionSyncFrameRef.current !== null)
+        window.cancelAnimationFrame(selectionSyncFrameRef.current);
+      selectionSyncFrameRef.current = null;
+    };
+  }, []);
 
   /* ════════════════════════════════════════════════════════════════
      H. 副作用：查找/保存快捷键、长按键复位、浮层定位、自动保存、后端、关窗落盘
@@ -1681,7 +2431,11 @@ export function WritingEditor({
     setPreferredSearchOffset(null);
     const editor = currentEditor();
     const range = currentEditorSelection(editor);
-    if (editor && document.activeElement === editor && range.end > range.start) {
+    if (
+      editor &&
+      document.activeElement === editor &&
+      range.end > range.start
+    ) {
       const start = range.start;
       const firstLine = contentRef.current
         .slice(start, range.end)
@@ -1715,18 +2469,23 @@ export function WritingEditor({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [saveRef]);
 
   // 长按键松开 / 窗口失焦都要复位，否则浮层会一直藏着（监听挂在 window 上，覆盖焦点丢失的情况）。
   useEffect(() => {
     const onKeyUp = (event: globalThis.KeyboardEvent) => {
+      if (event.code === "Space") spacePressRef.current = null;
       if (matchesHoldKey(event.key, settingsRef.current.hideKey)) releaseHold();
     };
+    const onBlur = () => {
+      spacePressRef.current = null;
+      releaseHold();
+    };
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", releaseHold);
+    window.addEventListener("blur", onBlur);
     return () => {
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", releaseHold);
+      window.removeEventListener("blur", onBlur);
     };
   }, [releaseHold]);
 
@@ -1738,7 +2497,13 @@ export function WritingEditor({
       void saveRef.current();
     }, settings.autoSaveInterval);
     return () => window.clearTimeout(timer);
-  }, [autoSaveEnabled, saveStatus, isComposing, settings.autoSaveInterval, saveRef]);
+  }, [
+    autoSaveEnabled,
+    saveStatus,
+    isComposing,
+    settings.autoSaveInterval,
+    saveRef,
+  ]);
 
   // 关窗前落盘：向全局注册表登记「保存当前文稿」；订阅主进程 flush 请求的只有根组件一处。
   useEffect(() => registerFlusher(() => saveRef.current()), [saveRef]);
@@ -1764,17 +2529,27 @@ export function WritingEditor({
     if (document.activeElement !== editor) return;
     const stage = editor.closest<HTMLElement>(".editor-stage");
     const mirror = highlightRef.current;
-    const caretRect = mirror && textRectAtOffset(mirror, contentRef.current, selectionRef.current.end);
+    const caretRect =
+      mirror &&
+      textRectAtOffset(mirror, contentRef.current, selectionRef.current.end);
     if (!stage || !caretRect) return;
     const stageRect = stage.getBoundingClientRect();
     const margin = 36;
-    if (caretRect.bottom > stageRect.bottom - margin) stage.scrollTop += caretRect.bottom - (stageRect.bottom - margin);
-    else if (caretRect.top < stageRect.top + margin) stage.scrollTop -= stageRect.top + margin - caretRect.top;
+    if (caretRect.bottom > stageRect.bottom - margin)
+      stage.scrollTop += caretRect.bottom - (stageRect.bottom - margin);
+    else if (caretRect.top < stageRect.top + margin)
+      stage.scrollTop -= stageRect.top + margin - caretRect.top;
   }, [settings.pageLayout, viewportSize.height]);
 
   useLayoutEffect(() => {
     resizeSingleEditor();
-  }, [resizeSingleEditor, content, settings.fontSize, settings.fontFamily, settings.pageZoom]);
+  }, [
+    resizeSingleEditor,
+    content,
+    settings.fontSize,
+    settings.fontFamily,
+    settings.pageZoom,
+  ]);
 
   // Re-measure after sidebar / responsive width changes, since a narrower line wraps to more rows.
   useLayoutEffect(() => {
@@ -1803,7 +2578,12 @@ export function WritingEditor({
      I. 查找替换 / 上下文 / 锚点 / Toast / 后端
      ════════════════════════════════════════════════════════════════ */
 
-  const searchResult = useSearchWorker(content, searchQuery, searchOpen, preferredSearchOffset);
+  const searchResult = useSearchWorker(
+    content,
+    searchQuery,
+    searchOpen,
+    preferredSearchOffset,
+  );
   const searchMatches = searchResult.matches;
   const safeMatchIndex =
     searchMatches.length === 0
@@ -1817,7 +2597,10 @@ export function WritingEditor({
     const start = searchMatches[safeMatchIndex];
     if (start === undefined) return;
     const end = start + searchQuery.length;
-    const nextText = contentRef.current.slice(0, start) + replacement + contentRef.current.slice(end);
+    const nextText =
+      contentRef.current.slice(0, start) +
+      replacement +
+      contentRef.current.slice(end);
     const caret = start + replacement.length;
     applyProgrammaticEdit(nextText, { start: caret, end: caret }, "replace");
   }
@@ -1831,7 +2614,10 @@ export function WritingEditor({
     setActiveMatchIndex(0);
   }
 
-  function updateContext<K extends keyof ContextState>(key: K, value: ContextState[K]) {
+  function updateContext<K extends keyof ContextState>(
+    key: K,
+    value: ContextState[K],
+  ) {
     contextRef.current = { ...contextRef.current, [key]: value };
     setContext((prev) => ({ ...prev, [key]: value }));
     markDirty();
@@ -1860,11 +2646,20 @@ export function WritingEditor({
     const segments = contextRef.current.outlineSegments;
     if (resolved.segment) {
       const id = resolved.segment.id;
-      setSegments(segments.map((segment) => (segment.id === id ? { ...segment, text } : segment)));
+      setSegments(
+        segments.map((segment) =>
+          segment.id === id ? { ...segment, text } : segment,
+        ),
+      );
       return;
     }
     if (!text) return;
-    const created = createSegment(contentRef.current, parseChapters(contentRef.current), resolved.chapter.bodyStart, text);
+    const created = createSegment(
+      contentRef.current,
+      parseChapters(contentRef.current),
+      resolved.chapter.bodyStart,
+      text,
+    );
     setSegments([...segments, created]);
   }
 
@@ -1872,10 +2667,18 @@ export function WritingEditor({
     const segments = contextRef.current.outlineSegments;
     if (resolved.segment) {
       const id = resolved.segment.id;
-      setSegments(segments.map((segment) => (segment.id === id ? { ...segment, inject } : segment)));
+      setSegments(
+        segments.map((segment) =>
+          segment.id === id ? { ...segment, inject } : segment,
+        ),
+      );
     } else if (!inject) {
       // 空章首段也可以先关掉：建一个空段记录开关
-      const created = createSegment(contentRef.current, parseChapters(contentRef.current), resolved.chapter.bodyStart);
+      const created = createSegment(
+        contentRef.current,
+        parseChapters(contentRef.current),
+        resolved.chapter.bodyStart,
+      );
       setSegments([...segments, { ...created, inject }]);
     }
   }
@@ -1885,7 +2688,11 @@ export function WritingEditor({
     const text = contentRef.current;
     const index = parseChapters(text);
     const caret = selectionRef.current.start;
-    const layout = layoutOutline(text, index, contextRef.current.outlineSegments);
+    const layout = layoutOutline(
+      text,
+      index,
+      contextRef.current.outlineSegments,
+    );
     const existing = segmentStartingAt(text, layout, index, caret);
     setWorkbenchTab("outline");
     if (existing?.segment) {
@@ -1905,14 +2712,27 @@ export function WritingEditor({
     const text = contentRef.current;
     const index = parseChapters(text);
     const caret = selectionRef.current.start;
-    const layout = layoutOutline(text, index, contextRef.current.outlineSegments);
+    const layout = layoutOutline(
+      text,
+      index,
+      contextRef.current.outlineSegments,
+    );
     const occupied = segmentStartingAt(text, layout, index, caret);
     if (occupied?.segment && occupied.segment.id !== id) {
-      flash("anchor", () => setAnchorNotice("光标所在段落已经是另一段大纲的起点。"), () => setAnchorNotice(null), 4000);
+      flash(
+        "anchor",
+        () => setAnchorNotice("光标所在段落已经是另一段大纲的起点。"),
+        () => setAnchorNotice(null),
+        4000,
+      );
       return;
     }
     const moved = createSegment(text, index, caret);
-    setSegments(contextRef.current.outlineSegments.map((segment) => (segment.id === id ? { ...segment, anchor: moved.anchor } : segment)));
+    setSegments(
+      contextRef.current.outlineSegments.map((segment) =>
+        segment.id === id ? { ...segment, anchor: moved.anchor } : segment,
+      ),
+    );
   }
 
   /** 删除一段：去掉边界，正文归入上一段；merge = 大纲文字接到上一段末尾（上一段是空章首则就地建段）。 */
@@ -1921,19 +2741,35 @@ export function WritingEditor({
     const id = resolved.segment.id;
     const text = contentRef.current;
     const index = parseChapters(text);
-    const layout = layoutOutline(text, index, contextRef.current.outlineSegments);
+    const layout = layoutOutline(
+      text,
+      index,
+      contextRef.current.outlineSegments,
+    );
     const list = layout.byChapter[resolved.chapter.index];
     const previous = list[resolved.ordinal - 2] ?? null;
-    let segments = contextRef.current.outlineSegments.filter((segment) => segment.id !== id);
+    let segments = contextRef.current.outlineSegments.filter(
+      (segment) => segment.id !== id,
+    );
     const carried = resolved.segment.text.trim();
     if (merge && previous && carried) {
       if (previous.segment) {
         const prevId = previous.segment.id;
         segments = segments.map((segment) =>
-          segment.id === prevId ? { ...segment, text: segment.text.trim() ? `${segment.text.trimEnd()}\n${carried}` : carried } : segment,
+          segment.id === prevId
+            ? {
+                ...segment,
+                text: segment.text.trim()
+                  ? `${segment.text.trimEnd()}\n${carried}`
+                  : carried,
+              }
+            : segment,
         );
       } else {
-        segments = [...segments, createSegment(text, index, previous.chapter.bodyStart, carried)];
+        segments = [
+          ...segments,
+          createSegment(text, index, previous.chapter.bodyStart, carried),
+        ];
       }
     }
     setSegments(segments);
@@ -1951,31 +2787,62 @@ export function WritingEditor({
   }
 
   /** 把光标放到某个偏移并让该行出现在视口上部（目录跳转、纠错定位共用）。 */
-  function jumpToOffset(target: number) {
+  function jumpToOffset(target: number, selectionEnd = target) {
     const editor = currentEditor();
     if (!editor) return;
     const offset = Math.max(0, Math.min(target, contentRef.current.length));
+    const end = Math.max(
+      offset,
+      Math.min(selectionEnd, contentRef.current.length),
+    );
     editor.focus();
-    setEditorSelection(offset, offset, editor);
-    handleSelectionChange({ start: offset, end: offset });
-    // 让该行出现在视口上部：浏览器先将原生选区滚入视野，再对单页编辑器微调滚动位置。
-    window.requestAnimationFrame(() => {
-      if (editor instanceof HTMLTextAreaElement) {
-        const point = caretTopInEditor(editor, offset);
-        if (point !== null) editor.scrollTop = Math.max(0, point - 80);
-      }
-      popoverRef.current?.relayout();
-    });
-  }
+    setEditorSelection(offset, end, editor);
+    handleSelectionChange({ start: offset, end });
 
-  /** 估算某偏移所在行在 textarea 内容坐标系里的 top（粗略：按换行数 × 行高）。 */
-  function caretTopInEditor(editor: HTMLTextAreaElement, offset: number): number | null {
-    const lineHeight = Number.parseFloat(window.getComputedStyle(editor).lineHeight);
-    if (!Number.isFinite(lineHeight)) return null;
-    let lines = 0;
-    const text = contentRef.current;
-    for (let i = 0; i < offset && i < text.length; i += 1) if (text.charCodeAt(i) === 10) lines += 1;
-    return lines * lineHeight;
+    // 等分页 DOM / 选区稳定后，按真实目标文字矩形滚动写作区，而非依赖浏览器
+    // 是否恰好把 contentEditable 的原生选区滚进了正确的内部滚动容器。
+    window.requestAnimationFrame(() => {
+      const stage = editor.closest<HTMLElement>(".editor-stage");
+      if (stage) {
+        let targetRect: DOMRect | null = null;
+        if (editor instanceof HTMLTextAreaElement) {
+          const mirror = highlightRef.current;
+          if (mirror)
+            targetRect = textRectAtOffset(mirror, contentRef.current, offset);
+        } else {
+          const pages = Array.from(
+            editor.querySelectorAll<HTMLElement>(
+              "[data-page-start][data-page-end]",
+            ),
+          );
+          const page = pages.find((node, index) => {
+            const start = Number(node.dataset.pageStart ?? 0);
+            const end = Number(node.dataset.pageEnd ?? start);
+            return (
+              offset >= start && (offset < end || index === pages.length - 1)
+            );
+          });
+          if (page) {
+            const start = Number(page.dataset.pageStart ?? 0);
+            targetRect = textRectAtOffset(
+              page,
+              page.textContent ?? "",
+              offset - start,
+            );
+          }
+        }
+        if (targetRect) {
+          const stageRect = stage.getBoundingClientRect();
+          const desiredTop = stageRect.top + 80;
+          if (
+            targetRect.top < desiredTop ||
+            targetRect.top > stageRect.bottom - 80
+          )
+            stage.scrollTop += targetRect.top - desiredTop;
+        }
+      }
+      window.requestAnimationFrame(() => popoverRef.current?.relayout());
+    });
   }
 
   /**
@@ -1985,13 +2852,23 @@ export function WritingEditor({
   function insertChapterAt(where: "caret" | "end") {
     const text = contentRef.current;
     const offset = where === "end" ? text.length : selectionRef.current.start;
-    const inserted = insertChapterMark(text, offset, defaultChapterTitleAt(parseChapters(text), offset));
+    const inserted = insertChapterMark(
+      text,
+      offset,
+      defaultChapterTitleAt(parseChapters(text), offset),
+    );
     const renumbered = renumberChapters(inserted.text);
     const caret = renumbered.map(inserted.caret);
     // 大纲段：插在段首的标记把那一段推到新章里，起点正好在插入点的段跟着走（成为新章的章首段）
     const span = diffEditSpan(text, inserted.text);
-    const mapOffset = (o: number) => renumbered.map(o >= span.changeStart ? o + span.delta : o);
-    applyProgrammaticEdit(renumbered.text, { start: caret, end: caret }, "chapter", mapOffset);
+    const mapOffset = (o: number) =>
+      renumbered.map(o >= span.changeStart ? o + span.delta : o);
+    applyProgrammaticEdit(
+      renumbered.text,
+      { start: caret, end: caret },
+      "chapter",
+      mapOffset,
+    );
     setChaptersOpen(true);
   }
 
@@ -2001,7 +2878,12 @@ export function WritingEditor({
     const renumbered = renumberChapters(text);
     if (renumbered.text === text) return;
     const caret = selectionRef.current;
-    applyProgrammaticEdit(renumbered.text, { start: renumbered.map(caret.start), end: renumbered.map(caret.end) }, "chapter-renumber", renumbered.map);
+    applyProgrammaticEdit(
+      renumbered.text,
+      { start: renumbered.map(caret.start), end: renumbered.map(caret.end) },
+      "chapter-renumber",
+      renumbered.map,
+    );
   }
 
   /** 改写某章的标记行。光标 / 标记行之后的大纲段起点按长度差平移（章首段锚在标记行上，不动）。 */
@@ -2012,14 +2894,22 @@ export function WritingEditor({
     if (nextText === null || nextText === text) return;
     const delta = nextText.length - text.length;
     const caret = selectionRef.current;
-    const shift = (offset: number) => (offset >= chapter.bodyStart ? Math.max(0, offset + delta) : offset);
+    const shift = (offset: number) =>
+      offset >= chapter.bodyStart ? Math.max(0, offset + delta) : offset;
     history.record("chapter-rename", false);
-    setEditorDocument(nextText, { start: shift(caret.start), end: shift(caret.end) }, shift);
+    setEditorDocument(
+      nextText,
+      { start: shift(caret.start), end: shift(caret.end) },
+      shift,
+    );
   }
 
   /** 标题区的「本章」输入框：改写光标所在章的标记行。 */
   function renameCurrentChapter(nextTitle: string) {
-    renameChapter(chapterAt(parseChapters(contentRef.current), selectionRef.current.start), nextTitle);
+    renameChapter(
+      chapterAt(parseChapters(contentRef.current), selectionRef.current.start),
+      nextTitle,
+    );
   }
 
   /**
@@ -2033,12 +2923,17 @@ export function WritingEditor({
     const delta = removed.length - text.length;
     const caret = selectionRef.current;
     const shift = (offset: number) =>
-      offset >= chapter.bodyStart ? Math.max(0, offset + delta) : Math.min(offset, chapter.markStart);
+      offset >= chapter.bodyStart
+        ? Math.max(0, offset + delta)
+        : Math.min(offset, chapter.markStart);
     const renumbered = renumberChapters(removed);
     history.record("chapter-remove", false);
     setEditorDocument(
       renumbered.text,
-      { start: renumbered.map(shift(caret.start)), end: renumbered.map(shift(caret.end)) },
+      {
+        start: renumbered.map(shift(caret.start)),
+        end: renumbered.map(shift(caret.end)),
+      },
       (o) => renumbered.map(shift(o)),
     );
   }
@@ -2070,7 +2965,11 @@ export function WritingEditor({
     event.stopPropagation();
     clearExpandTimer();
     expander.cancel();
-    setContextMenu({ x: event.clientX, y: event.clientY, items: contextMenuItems() });
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      items: contextMenuItems(),
+    });
   }
 
   /** 通过浏览器原生输入路径插入文字（走 onChange，可撤销）；失败时手动写入。 */
@@ -2081,7 +2980,8 @@ export function WritingEditor({
     if (document.execCommand("insertText", false, text)) return;
     const range = selectionRef.current;
     const current = contentRef.current;
-    const nextText = current.slice(0, range.start) + text + current.slice(range.end);
+    const nextText =
+      current.slice(0, range.start) + text + current.slice(range.end);
     const caret = range.start + text.length;
     applyProgrammaticEdit(nextText, { start: caret, end: caret }, "paste");
   }
@@ -2096,14 +2996,35 @@ export function WritingEditor({
       setFileBanner({ kind: "error", text: "这处原文已经改过，没有采纳。" });
       return;
     }
-    const nextText = text.slice(0, range.start) + issue.suggestion + text.slice(range.end);
+    const nextText =
+      text.slice(0, range.start) + issue.suggestion + text.slice(range.end);
     const caret = range.start + issue.suggestion.length;
-    applyProgrammaticEdit(nextText, { start: caret, end: caret }, "proofread-accept");
+    applyProgrammaticEdit(
+      nextText,
+      { start: caret, end: caret },
+      "proofread-accept",
+    );
   }
 
-  function locateIssue(issue: Issue) {
+  function locateIssue(issue: Issue, rangeIndex = 0) {
     setWorkbenchTab("proofread");
-    jumpToOffset(issue.ranges[0].start);
+    jumpToOffset(issue.ranges[rangeIndex]?.start ?? issue.ranges[0].start);
+  }
+
+  function toggleHighFrequencyHighlight(item: HighFrequencyTokenGroup) {
+    const items = proofreader.highFrequencyItems;
+    const isAlreadyActive =
+      activeHighFrequencySelection?.items === items &&
+      activeHighFrequencySelection.word === item.word;
+    setActiveHighFrequencySelection(
+      isAlreadyActive ? null : { word: item.word, items },
+    );
+  }
+
+  function runProofreadNow() {
+    proofreader.runLocal();
+    if (settings.proofreadModelEnabled && proofreader.available)
+      proofreader.run(true);
   }
 
   function contextMenuItems(): ContextMenuItem[] {
@@ -2114,8 +3035,22 @@ export function WritingEditor({
       void navigator.clipboard.writeText(selected).catch(() => undefined);
     };
     return [
-      { id: "undo", label: "撤销", icon: "undo", shortcut: "Ctrl+Z", disabled: !canUndo, onSelect: undo },
-      { id: "redo", label: "重做", icon: "redo", shortcut: "Ctrl+Y", disabled: !canRedo, onSelect: redo },
+      {
+        id: "undo",
+        label: "撤销",
+        icon: "undo",
+        shortcut: "Ctrl+Z",
+        disabled: !canUndo,
+        onSelect: undo,
+      },
+      {
+        id: "redo",
+        label: "重做",
+        icon: "redo",
+        shortcut: "Ctrl+Y",
+        disabled: !canRedo,
+        onSelect: redo,
+      },
       {
         id: "cut",
         label: "剪切",
@@ -2128,7 +3063,14 @@ export function WritingEditor({
           insertTextAtSelection("");
         },
       },
-      { id: "copy", label: "复制", icon: "copy", shortcut: "Ctrl+C", disabled: !hasSelection, onSelect: copySelection },
+      {
+        id: "copy",
+        label: "复制",
+        icon: "copy",
+        shortcut: "Ctrl+C",
+        disabled: !hasSelection,
+        onSelect: copySelection,
+      },
       {
         id: "paste",
         label: "粘贴",
@@ -2140,7 +3082,12 @@ export function WritingEditor({
             .then((text) => {
               if (text) insertTextAtSelection(text.replace(/\r\n?/g, "\n"));
             })
-            .catch(() => setFileBanner({ kind: "error", text: "无法读取剪贴板，请用 Ctrl+V 粘贴。" }));
+            .catch(() =>
+              setFileBanner({
+                kind: "error",
+                text: "无法读取剪贴板，请用 Ctrl+V 粘贴。",
+              }),
+            );
         },
       },
       {
@@ -2166,44 +3113,71 @@ export function WritingEditor({
       {
         id: "candidates",
         label: "立即取候选",
-        disabled: candidateLoading || !(candidateSource.isDemo || backendStatus === "ready"),
-        onSelect: () => scheduleCandidates(contentRef.current, selectionRef.current, true),
+        disabled:
+          candidateLoading ||
+          !(candidateSource.isDemo || backendStatus === "ready"),
+        onSelect: () =>
+          scheduleCandidates(contentRef.current, selectionRef.current, true),
       },
       {
         id: "expand",
         label: expander.running ? "停止展开" : "把候选展开为短句",
-        disabled: !(candidateOpen && candidateList.length > 0 && !candidateLoading),
+        disabled: !(
+          candidateOpen &&
+          candidateList.length > 0 &&
+          !candidateLoading
+        ),
         onSelect: () => {
           if (expander.running) expander.cancel();
           else startExpansion(currentPageItems());
         },
       },
-      { id: "chapter", label: "在此处分章", icon: "chapters", onSelect: () => insertChapterAt("caret") },
-      { id: "segment", label: "从这里新起大纲段", icon: "outline", onSelect: () => addSegmentAtCaret() },
+      {
+        id: "chapter",
+        label: "在此处分章",
+        icon: "chapters",
+        onSelect: () => insertChapterAt("caret"),
+      },
+      {
+        id: "segment",
+        label: "从这里新起大纲段",
+        icon: "outline",
+        onSelect: () => addSegmentAtCaret(),
+      },
       {
         id: "proofread",
-        label: "检查光标前的文字",
+        label: "运行纠错",
         icon: "check",
-        disabled: !proofreader.available,
-        onSelect: () => {
-          setWorkbenchTab("proofread");
-          proofreader.run(true);
-        },
+        onSelect: runProofreadNow,
       },
       {
         id: "character",
-        label: hasSelection ? `为「${selected.trim().slice(0, 8)}」建角色卡` : "打开角色面板",
+        label: hasSelection
+          ? `为「${selected.trim().slice(0, 8)}」建角色卡`
+          : "打开角色面板",
         icon: "person",
         onSelect: () => {
           setWorkbenchTab("characters");
           if (hasSelection) {
             const name = selected.trim().slice(0, 20);
-            if (name && !materialsRef.current.characters.some((c) => c.name === name)) {
+            if (
+              name &&
+              !materialsRef.current.characters.some((c) => c.name === name)
+            ) {
               updateMaterials({
                 ...materialsRef.current,
                 characters: [
                   ...materialsRef.current.characters,
-                  { id: crypto.randomUUID(), name, aliases: [], group: "main", background: "", personality: "", appearance: "", extra: [] },
+                  {
+                    id: crypto.randomUUID(),
+                    name,
+                    aliases: [],
+                    group: "main",
+                    background: "",
+                    personality: "",
+                    appearance: "",
+                    extra: [],
+                  },
                 ],
               });
             }
@@ -2231,9 +3205,23 @@ export function WritingEditor({
   };
 
   /* ── 大纲段：布局、光标所在段、是否在注入 ── */
-  const outlineLayout = useMemo(() => layoutOutline(content, chapterIndex, context.outlineSegments), [content, chapterIndex, context.outlineSegments]);
-  const currentSegment = useMemo(() => segmentAt(outlineLayout, chapterIndex, selection.start), [outlineLayout, chapterIndex, selection.start]);
-  const segmentInjecting = segmentInjects(currentSegment, selection.start, context.outlineEnabled);
+  const outlineLayout = useMemo(
+    () => layoutOutline(content, chapterIndex, context.outlineSegments),
+    [content, chapterIndex, context.outlineSegments],
+  );
+  const currentSegment = useMemo(
+    () => segmentAt(outlineLayout, chapterIndex, selection.start),
+    [outlineLayout, chapterIndex, selection.start],
+  );
+  const segmentInjecting = segmentInjects(
+    currentSegment,
+    selection.start,
+    context.outlineEnabled,
+  );
+
+  const activeHighFrequencyItem = proofreader.highFrequencyItems.find(
+    (item) => item.word === activeHighFrequencyWord,
+  );
 
   // 高亮层装饰：每个大纲段起点一条横线（光标所在段用强调色、其余淡）。纠错等功能只需往这个数组里追加。
   const decorations = useMemo<Decoration[]>(() => {
@@ -2254,15 +3242,53 @@ export function WritingEditor({
     for (const issue of proofreader.issues) {
       const kind = issue.kind === "grammar" ? "wavy" : "band";
       const active = issue.id === proofreader.activeIssue?.id;
-      for (const range of issue.ranges) list.push({ start: range.start, end: range.end, kind, tone: issue.kind, active });
+      for (const range of issue.ranges)
+        list.push({
+          start: range.start,
+          end: range.end,
+          kind,
+          tone: issue.kind,
+          groupId:
+            issue.kind === "local"
+              ? (issue.localGroupId ?? issue.key)
+              : undefined,
+          active,
+        });
+    }
+    if (activeHighFrequencyItem) {
+      for (const range of activeHighFrequencyItem.ranges)
+        list.push({
+          start: range.start,
+          end: range.end,
+          kind: "band",
+          tone: "local",
+          groupId: `high-frequency:${activeHighFrequencyItem.word}`,
+          active: true,
+        });
     }
     return list;
-  }, [outlineLayout, currentSegment, segmentInjecting, proofreader.issues, proofreader.activeIssue]);
-  const anchorDecorations = useMemo(() => decorations.filter((decoration) => decoration.kind === "anchor"), [decorations]);
-  const proofreadDecorations = useMemo(() => decorations.filter((decoration) => decoration.kind !== "anchor"), [decorations]);
+  }, [
+    outlineLayout,
+    currentSegment,
+    segmentInjecting,
+    proofreader.issues,
+    proofreader.activeIssue,
+    activeHighFrequencyItem,
+  ]);
+  const anchorDecorations = useMemo(
+    () => decorations.filter((decoration) => decoration.kind === "anchor"),
+    [decorations],
+  );
+  const proofreadDecorations = useMemo(
+    () => decorations.filter((decoration) => decoration.kind !== "anchor"),
+    [decorations],
+  );
 
   // Keep the mirror text exactly equal to the source text, even when no marks exist; it anchors caret geometry and CSS ranges.
-  const decoratedSegments = useMemo(() => splitByDecorations(content, anchorDecorations), [content, anchorDecorations]);
+  const decoratedSegments = useMemo(
+    () => splitByDecorations(content, anchorDecorations),
+    [content, anchorDecorations],
+  );
   const pageDecorationSegments = useMemo(() => {
     const buckets: Decoration[][] = pageSlices.map(() => []);
     const findPageIndex = (offset: number) => {
@@ -2281,8 +3307,17 @@ export function WritingEditor({
         if (decoration.start === decoration.end) {
           const pageIndex = findPageIndex(decoration.start);
           const page = pageSlices[pageIndex];
-          if (decoration.start >= page.start && (decoration.start < page.end || (pageIndex === pageSlices.length - 1 && decoration.start === page.end))) {
-            buckets[pageIndex].push({ ...decoration, start: decoration.start - page.start, end: decoration.end - page.start });
+          if (
+            decoration.start >= page.start &&
+            (decoration.start < page.end ||
+              (pageIndex === pageSlices.length - 1 &&
+                decoration.start === page.end))
+          ) {
+            buckets[pageIndex].push({
+              ...decoration,
+              start: decoration.start - page.start,
+              end: decoration.end - page.start,
+            });
           }
           continue;
         }
@@ -2290,12 +3325,20 @@ export function WritingEditor({
         const end = Math.min(content.length, decoration.end);
         if (end <= start) continue;
         const firstPage = findPageIndex(start);
-        for (let pageIndex = firstPage; pageIndex < pageSlices.length && pageSlices[pageIndex].start < end; pageIndex += 1) {
+        for (
+          let pageIndex = firstPage;
+          pageIndex < pageSlices.length && pageSlices[pageIndex].start < end;
+          pageIndex += 1
+        ) {
           const page = pageSlices[pageIndex];
           const clippedStart = Math.max(page.start, start);
           const clippedEnd = Math.min(page.end, end);
           if (clippedEnd > clippedStart) {
-            buckets[pageIndex].push({ ...decoration, start: clippedStart - page.start, end: clippedEnd - page.start });
+            buckets[pageIndex].push({
+              ...decoration,
+              start: clippedStart - page.start,
+              end: clippedEnd - page.start,
+            });
           }
         }
       }
@@ -2303,7 +3346,16 @@ export function WritingEditor({
 
     return pageSlices.map((page, index) => {
       const clipped = buckets[index];
-      const signature = JSON.stringify(clipped.map(({ start, end, kind, tone, active, label }) => [start, end, kind, tone, active, label]));
+      const signature = JSON.stringify(
+        clipped.map(({ start, end, kind, tone, active, label }) => [
+          start,
+          end,
+          kind,
+          tone,
+          active,
+          label,
+        ]),
+      );
       const cached = pageDecorationCacheRef.current.get(page);
       if (cached?.signature === signature) return cached.segments;
       const segments = splitByDecorations(page.text, clipped);
@@ -2316,36 +3368,68 @@ export function WritingEditor({
     // Both modes use the plain-text mirror so range offsets match content exactly; CSS Highlight itself does not change page layout.
     updateProofreadHighlights(highlightRef.current, proofreadDecorations);
     return () => updateProofreadHighlights(null, []);
-  }, [proofreadDecorations, pageDecorationSegments, decoratedSegments, content, settings.pageLayout]);
+  }, [
+    proofreadDecorations,
+    pageDecorationSegments,
+    decoratedSegments,
+    content,
+    settings.pageLayout,
+  ]);
 
   useLayoutEffect(() => {
     syncHighlightScroll();
-  }, [syncHighlightScroll, viewportSize.width, viewportSize.height, content, settings.fontSize, settings.fontFamily, settings.pageZoom]);
+  }, [
+    syncHighlightScroll,
+    viewportSize.width,
+    viewportSize.height,
+    content,
+    settings.fontSize,
+    settings.fontFamily,
+    settings.pageZoom,
+  ]);
 
   const bookEyebrow = book ? `${book.title} · 第 ${book.volume + 1} 卷` : null;
   /** 目录面板里的卷列表：当前卷用编辑器里的实时标题与字数。 */
-  const currentVolumeId = volumes?.find((volume) => volume.volume === book?.volume)?.id;
+  const currentVolumeId = volumes?.find(
+    (volume) => volume.volume === book?.volume,
+  )?.id;
   const panelVolumes = useMemo(
     () =>
       book && volumes
         ? volumes.map((volume) =>
-            volume.volume === book.volume ? { ...volume, title, characterCount: chapterIndex.totalChars } : volume,
+            volume.volume === book.volume
+              ? { ...volume, title, characterCount: chapterIndex.totalChars }
+              : volume,
           )
         : undefined,
     [book, volumes, title, chapterIndex.totalChars],
   );
   const deferredContent = useDeferredValue(content);
-  const selectedText = selection.end > selection.start ? content.slice(selection.start, Math.min(selection.end, selection.start + 200)) : "";
+  const selectedText =
+    selection.end > selection.start
+      ? content.slice(
+          selection.start,
+          Math.min(selection.end, selection.start + 200),
+        )
+      : "";
 
-  const allNotices = [...promptPreview.notices, ...(windowNotice ? [windowNotice] : [])];
+  const allNotices = [
+    ...promptPreview.notices,
+    ...(windowNotice ? [windowNotice] : []),
+  ];
 
   const hideKeyLabel = HOLD_KEY_SHORT[settings.hideKey];
   // 两个键绑成同一个时只提示隐藏（隐藏优先），免得底栏写出两句一样的键
-  const expandKeyLabel = settings.expandKey === settings.hideKey ? "" : HOLD_KEY_SHORT[settings.expandKey];
-  const sampleKeyLabel = settings.sampleKey === "Off" ? "" : HOLD_KEY_SHORT[settings.sampleKey];
+  const expandKeyLabel =
+    settings.expandKey === settings.hideKey
+      ? ""
+      : HOLD_KEY_SHORT[settings.expandKey];
+  const sampleKeyLabel =
+    settings.sampleKey === "Off" ? "" : HOLD_KEY_SHORT[settings.sampleKey];
 
   /** 浮层淡化：长按隐藏键、输入法组字保留浮窗，或右键菜单打开时让出视线。 */
-  const popoverFaded = holdFaded || (isComposing && settings.keepPopover) || contextMenu !== null;
+  const popoverFaded =
+    holdFaded || (isComposing && settings.keepPopover) || contextMenu !== null;
 
   const statusHint = isComposing
     ? settings.keepPopover
@@ -2359,9 +3443,9 @@ export function WritingEditor({
           ? rebuildHint
           : proofreader.activeIssue
             ? `${ISSUE_KIND_LABEL[proofreader.activeIssue.kind]}：${proofreader.activeIssue.message}${proofreader.activeIssue.suggestion ? ` → ${proofreader.activeIssue.suggestion}` : ""}`
-          : settings.quickMode
-            ? `快速模式常驻 · 长按${hideKeyLabel || "隐藏键"}暂时隐藏浮层`
-            : `停顿后出现候选 · ↑↓ 选择 · 数字键插入${expandKeyLabel ? ` · 长按 ${expandKeyLabel} 展开短句` : ""}${sampleKeyLabel ? ` · ${sampleKeyLabel} 随机` : ""}`;
+            : settings.quickMode
+              ? `快速模式常驻 · 长按${hideKeyLabel || "隐藏键"}暂时隐藏浮层`
+              : `停顿后出现候选 · ↑↓ 选择 · 数字键插入${expandKeyLabel ? ` · 长按 ${expandKeyLabel} 展开短句` : ""}${sampleKeyLabel ? ` · ${sampleKeyLabel} 随机` : ""}`;
 
   return (
     <div
@@ -2466,14 +3550,20 @@ export function WritingEditor({
             <Icon name="export" />
           </button>
           <details className="toolbar-more">
-            <summary className="icon-button" title="更多工具" aria-label="更多工具">
+            <summary
+              className="icon-button"
+              title="更多工具"
+              aria-label="更多工具"
+            >
               <Icon name="more" />
             </summary>
             <div className="toolbar-more-menu">
               <button
                 type="button"
                 onClick={(event) => {
-                  event.currentTarget.closest("details")?.removeAttribute("open");
+                  event.currentTarget
+                    .closest("details")
+                    ?.removeAttribute("open");
                   exportTxt();
                 }}
               >
@@ -2515,8 +3605,14 @@ export function WritingEditor({
 
           <span className="toolbar-divider" aria-hidden="true" />
 
-          <FontPicker family={settings.fontFamily} onFamilyChange={(family) => onSettingChange("fontFamily", family)} />
-          <FontSizePicker fontSize={settings.fontSize} onFontSizeChange={(size) => onSettingChange("fontSize", size)} />
+          <FontPicker
+            family={settings.fontFamily}
+            onFamilyChange={(family) => onSettingChange("fontFamily", family)}
+          />
+          <FontSizePicker
+            fontSize={settings.fontSize}
+            onFontSizeChange={(size) => onSettingChange("fontSize", size)}
+          />
         </div>
       </header>
 
@@ -2541,6 +3637,15 @@ export function WritingEditor({
             onClose={() => setChaptersOpen(false)}
           />
         )}
+        {proofreader.highFrequencyStatus !== "idle" && (
+          <HighFrequencyPanel
+            items={proofreader.highFrequencyItems}
+            status={proofreader.highFrequencyStatus}
+            errorMessage={proofreader.highFrequencyError}
+            activeWord={activeHighFrequencyWord}
+            onSelect={toggleHighFrequencyHighlight}
+          />
+        )}
         {searchOpen && (
           <SearchPanel
             focusSignal={searchFocusSignal}
@@ -2561,9 +3666,7 @@ export function WritingEditor({
               if (!editor) return;
               const end = start + searchQuery.length;
               setActiveMatchIndex(index);
-              editor.focus();
-              setEditorSelection(start, end, editor);
-              handleSelectionChange({ start, end });
+              jumpToOffset(start, end);
             }}
             onReplaceCurrent={replaceCurrentMatch}
             onReplaceAll={replaceAllMatches}
@@ -2571,20 +3674,33 @@ export function WritingEditor({
           />
         )}
 
-        <section className="editor-stage" aria-label="写作区" onScroll={() => popoverRef.current?.relayout()}>
+        <section
+          className="editor-stage"
+          aria-label="写作区"
+          onScroll={() => popoverRef.current?.relayout()}
+        >
           <div className="document-sheet">
             <div className="writing-column">
               {fileBanner && (
-                <div className={`file-banner is-${fileBanner.kind}`} role="status">
+                <div
+                  className={`file-banner is-${fileBanner.kind}`}
+                  role="status"
+                >
                   <span>{fileBanner.text}</span>
-                  <button className="link-button" type="button" onClick={() => setFileBanner(null)}>
+                  <button
+                    className="link-button"
+                    type="button"
+                    onClick={() => setFileBanner(null)}
+                  >
                     知道了
                   </button>
                 </div>
               )}
 
               <div className="document-heading">
-                {bookEyebrow && <span className="document-eyebrow">{bookEyebrow}</span>}
+                {bookEyebrow && (
+                  <span className="document-eyebrow">{bookEyebrow}</span>
+                )}
                 <input
                   className="document-title"
                   type="text"
@@ -2610,7 +3726,9 @@ export function WritingEditor({
                         placeholder="章节标题"
                       />
                     ) : (
-                      <span className="document-chapter-title is-static">{chapterLabel(currentChapter)}</span>
+                      <span className="document-chapter-title is-static">
+                        {chapterLabel(currentChapter)}
+                      </span>
                     )}
                   </div>
                 )}
@@ -2619,19 +3737,30 @@ export function WritingEditor({
 
               {/* 编辑器外壳：高亮层在下，透明 textarea 在上，两层字体必须完全一致 */}
               <div className="editor-shell">
-                <div className={`highlight-layer ${settings.pageLayout === "double" ? "is-paged" : ""}`} ref={highlightRef} aria-hidden="true">
+                <div
+                  className={`highlight-layer ${settings.pageLayout === "double" ? "is-paged" : ""}`}
+                  ref={highlightRef}
+                  aria-hidden="true"
+                >
                   {settings.pageLayout === "double" ? (
                     <div className="paged-highlight-spreads">
                       {pageSpreads.map((spread) => (
-                        <div className="paged-spread" key={`highlight-spread-${spread[0]?.index ?? 0}`}>
+                        <div
+                          className="paged-spread"
+                          key={`highlight-spread-${spread[0]?.index ?? 0}`}
+                        >
                           {spread.map((page) => (
                             <MemoizedPagedHighlightPage
                               key={`highlight-page-${page.index}`}
                               page={page}
-                              segments={pageDecorationSegments[page.index] ?? []}
+                              segments={
+                                pageDecorationSegments[page.index] ?? []
+                              }
                             />
                           ))}
-                          {spread.length === 1 && <div className="paged-page is-blank" />}
+                          {spread.length === 1 && (
+                            <div className="paged-page is-blank" />
+                          )}
                         </div>
                       ))}
                     </div>
@@ -2643,7 +3772,9 @@ export function WritingEditor({
                             key={segment.key}
                             className={`deco deco-${segment.decoration.kind}`}
                             data-tone={segment.decoration.tone}
-                            data-active={segment.decoration.active ? "" : undefined}
+                            data-active={
+                              segment.decoration.active ? "" : undefined
+                            }
                             data-label={segment.decoration.label}
                           >
                             {segment.text}
@@ -2660,7 +3791,8 @@ export function WritingEditor({
                   <textarea
                     ref={(element) => {
                       editorRef.current = element;
-                      if (settings.pageLayout === "single") activeEditorRef.current = element;
+                      if (settings.pageLayout === "single")
+                        activeEditorRef.current = element;
                     }}
                     className="writing-area"
                     value={content}
@@ -2670,7 +3802,11 @@ export function WritingEditor({
                     autoCapitalize="off"
                     autoCorrect="off"
                     onChange={handleEditorChange}
-                    onSelect={(event) => handleSelectionChange(currentEditorSelection(event.currentTarget))}
+                    onSelect={(event) =>
+                      handleSelectionChange(
+                        currentEditorSelection(event.currentTarget),
+                      )
+                    }
                     onFocus={(event) => handleSurfaceFocus(event.currentTarget)}
                     onBlur={handleSurfaceBlur}
                     onKeyDown={handleEditorKeyDown}
@@ -2688,7 +3824,8 @@ export function WritingEditor({
                   <div
                     ref={(element) => {
                       pagedEditorRef.current = element;
-                      if (settings.pageLayout === "double") activeEditorRef.current = element;
+                      if (settings.pageLayout === "double")
+                        activeEditorRef.current = element;
                     }}
                     className="writing-area paged-writing-area"
                     contentEditable="plaintext-only"
@@ -2699,7 +3836,11 @@ export function WritingEditor({
                     data-placeholder="在这里开始写作。停顿片刻后，下一个词会出现在光标下方。"
                     spellCheck={false}
                     onInput={handlePagedEditorInput}
-                    onSelect={(event) => handleSelectionChange(currentEditorSelection(event.currentTarget))}
+                    onSelect={(event) =>
+                      handleSelectionChange(
+                        currentEditorSelection(event.currentTarget),
+                      )
+                    }
                     onFocus={(event) => handleSurfaceFocus(event.currentTarget)}
                     onBlur={handleSurfaceBlur}
                     onKeyDown={handleEditorKeyDown}
@@ -2754,16 +3895,23 @@ export function WritingEditor({
             activeIssueId: proofreader.activeIssue?.id ?? null,
             status: proofreader.status,
             ready: candidateSource.isDemo || backendStatus === "ready",
-            available: proofreader.available,
             slots: backend.profile?.slots ?? 1,
             isDemo: proofreader.isDemo,
-            auto: settings.proofreadAuto,
-            local: settings.proofreadLocal,
+            auto: settings.proofreadAuto && settings.proofreadModelEnabled,
+            localStatus: proofreader.highFrequencyStatus,
+            modelEnabled: settings.proofreadModelEnabled,
             maxFindings: settings.proofreadMaxFindings,
             onAutoChange: (next) => onSettingChange("proofreadAuto", next),
-            onLocalChange: (next) => onSettingChange("proofreadLocal", next),
-            onMaxFindingsChange: (next) => onSettingChange("proofreadMaxFindings", next),
-            onCheckNow: () => proofreader.run(true),
+            onModelEnabledChange: (next) => {
+              onSettingChange("proofreadModelEnabled", next);
+              if (!next) {
+                onSettingChange("proofreadAuto", false);
+                proofreader.cancel();
+              }
+            },
+            onMaxFindingsChange: (next) =>
+              onSettingChange("proofreadMaxFindings", next),
+            onRunNow: runProofreadNow,
             onCancel: proofreader.cancel,
             onAccept: acceptIssue,
             onDismiss: proofreader.dismiss,
@@ -2774,7 +3922,10 @@ export function WritingEditor({
         <WorkbenchRail
           tab={workbenchTab}
           onSelectTab={setWorkbenchTab}
-          badges={{ context: Math.min(hits.length, 99), proofread: Math.min(proofreader.issues.length, 99) }}
+          badges={{
+            context: Math.min(hits.length, 99),
+            proofread: Math.min(proofreader.issues.length, 99),
+          }}
         />
       </main>
 
@@ -2784,9 +3935,13 @@ export function WritingEditor({
           {chapterIndex.hasMarks ? (
             <>
               <span>本章</span>
-              <span className="character-count">{currentChapter.chars.toLocaleString("zh-CN")}</span>
+              <span className="character-count">
+                {currentChapter.chars.toLocaleString("zh-CN")}
+              </span>
               <span>字 · {book ? "全卷" : "全文"}</span>
-              <span className="character-count">{chapterIndex.totalChars.toLocaleString("zh-CN")}</span>
+              <span className="character-count">
+                {chapterIndex.totalChars.toLocaleString("zh-CN")}
+              </span>
               <span>字</span>
             </>
           ) : (
@@ -2796,7 +3951,10 @@ export function WritingEditor({
             </>
           )}
           {(currentSegment.count > 1 || currentSegment.segment) && (
-            <span className="statusbar-segment" title="光标所在的大纲段 / 本章段数">
+            <span
+              className="statusbar-segment"
+              title="光标所在的大纲段 / 本章段数"
+            >
               大纲段 {currentSegment.ordinal}/{currentSegment.count}
             </span>
           )}
@@ -2812,7 +3970,11 @@ export function WritingEditor({
           {statusHint}
         </div>
         <div className="statusbar-right">
-          <div className="page-view-controls" role="group" aria-label="纸张视图">
+          <div
+            className="page-view-controls"
+            role="group"
+            aria-label="纸张视图"
+          >
             <label className="page-zoom-control" title="调整纸张显示比例">
               <span>{settings.pageZoom}%</span>
               <input
@@ -2822,10 +3984,16 @@ export function WritingEditor({
                 step={5}
                 value={settings.pageZoom}
                 aria-label="纸张大小"
-                onChange={(event) => onSettingChange("pageZoom", Number(event.currentTarget.value))}
+                onChange={(event) =>
+                  onSettingChange("pageZoom", Number(event.currentTarget.value))
+                }
               />
             </label>
-            <div className="page-layout-toggle" role="group" aria-label="页面排版">
+            <div
+              className="page-layout-toggle"
+              role="group"
+              aria-label="页面排版"
+            >
               <button
                 type="button"
                 className={settings.pageLayout === "single" ? "is-active" : ""}
@@ -2844,7 +4012,10 @@ export function WritingEditor({
               </button>
             </div>
           </div>
-          <span className={`save-indicator ${saveStatus === "error" ? "has-error" : ""}`} aria-live="polite">
+          <span
+            className={`save-indicator ${saveStatus === "error" ? "has-error" : ""}`}
+            aria-live="polite"
+          >
             <span className="save-dot" />
             {saveLabel[saveStatus]}
           </span>
@@ -2861,7 +4032,9 @@ export function WritingEditor({
             settings.pageLayout === "double"
               ? () => {
                   const editor = pagedEditorRef.current;
-                  return editor ? editableCaretPoint(editor, selection.start) : null;
+                  return editor
+                    ? editableCaretPoint(editor, selection.start)
+                    : null;
                 }
               : undefined
           }
@@ -2881,15 +4054,22 @@ export function WritingEditor({
           hideKeyLabel={hideKeyLabel}
           expandKeyLabel={expandKeyLabel}
           sampleKeyLabel={sampleKeyLabel}
-          expansions={visibleCandidates.map((_, index) => expander.rows[page * pageSize + index] ?? null)}
+          expansions={visibleCandidates.map(
+            (_, index) => expander.rows[page * pageSize + index] ?? null,
+          )}
           expanding={expander.running}
           expandHint={settings.expandEnabled && Boolean(expandKeyLabel)}
           onHover={(index) => setGlobalIndex(page * pageSize + index)}
           onPick={pickCandidate}
-          onRetry={() => scheduleCandidates(contentRef.current, selectionRef.current, true)}
+          onRetry={() =>
+            scheduleCandidates(contentRef.current, selectionRef.current, true)
+          }
           onSaveErrorInfo={
             candidateErrorRequestId && !candidateSource.isDemo && platform.api
-              ? () => platform.api!.saveCandidateDiagnostics(candidateErrorRequestId)
+              ? () =>
+                  platform.api!.saveCandidateDiagnostics(
+                    candidateErrorRequestId,
+                  )
               : undefined
           }
           onContextMenu={openContextMenu}
@@ -2914,7 +4094,14 @@ export function WritingEditor({
       )}
 
       {/* ══ 右键菜单 ══ */}
-      {contextMenu && <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextMenu.items} onClose={closeContextMenu} />}
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          onClose={closeContextMenu}
+        />
+      )}
 
       {/* ══ 日志弹窗 ══ */}
       {logText !== null && (
@@ -2925,7 +4112,12 @@ export function WritingEditor({
             if (event.target === event.currentTarget) setLogText(null);
           }}
         >
-          <section className="log-dialog" role="dialog" aria-modal="true" aria-labelledby="log-title">
+          <section
+            className="log-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="log-title"
+          >
             <div className="panel-heading">
               <div>
                 <span className="panel-eyebrow">本地服务</span>

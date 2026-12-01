@@ -61,8 +61,9 @@ function PracticeEditor({
       quickMode: false,
       keepPopover: false,
       expandAuto: false,
+      proofreadModelEnabled: false,
       proofreadAuto: false,
-      proofreadLocal: false,
+      proofreadLocal: true,
     }),
     [settings],
   );

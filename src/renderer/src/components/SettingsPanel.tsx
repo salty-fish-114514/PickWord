@@ -96,7 +96,12 @@ function SelectSetting<T extends string>({
       <div className="setting-label-row">
         <label htmlFor={id}>{label}</label>
       </div>
-      <select id={id} className="select-field" value={value} onChange={(event) => onChange(event.target.value)}>
+      <select
+        id={id}
+        className="select-field"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      >
         {(Object.keys(options) as T[]).map((key) => (
           <option key={key} value={key}>
             {options[key]}
@@ -117,26 +122,43 @@ function PresetSetting({
 }: {
   values: SettingsValues;
   detectedSlots: number | null;
-  onChange: <K extends keyof SettingsValues>(key: K, value: SettingsValues[K]) => void;
+  onChange: <K extends keyof SettingsValues>(
+    key: K,
+    value: SettingsValues[K],
+  ) => void;
   onOpenBackendSettings?: () => void;
 }) {
   const current = detectPreset(values);
   const needSlots = detectedSlots !== null && detectedSlots < 2;
   return (
     <div className="setting-block theme-block">
-      <span className="setting-title">写作节奏{current === "custom" ? "（自定义）" : ""}</span>
-      <PresetCards values={values} onApply={(name) => applyPreset(name, values, onChange)} />
+      <span className="setting-title">
+        写作节奏{current === "custom" ? "（自定义）" : ""}
+      </span>
+      <PresetCards
+        values={values}
+        onApply={(name) => applyPreset(name, values, onChange)}
+      />
       <p className="setting-hint">
-        {current === "custom" ? "下面的自动项已单独改过；点一张卡可整体恢复。" : "随时可以在下面逐项调整；调过任何一项即变为「自定义」。"}{" "}
-        槽 0 出候选和展开，槽 1 纠错；这些自动项也可以在下面和「纠错」页单独开关。
+        {current === "custom"
+          ? "下面的自动项已单独改过；点一张卡可整体恢复。"
+          : "随时可以在下面逐项调整；调过任何一项即变为「自定义」。"}{" "}
+        槽 0 出候选和展开，槽 1
+        纠错；这些自动项也可以在下面和「纠错」页单独开关。
       </p>
       {needSlots && (
         <p className="setting-hint is-warning">
-          本地模型目前只有 {detectedSlots} 个槽位，自动纠错用不上（它会和候选抢上下文缓存）。到「模型与推理」把「并行槽位」设为 2 即可启用。
+          本地模型目前只有 {detectedSlots}{" "}
+          个槽位，自动纠错用不上（它会和候选抢上下文缓存）。到「模型与推理」把「并行槽位」设为
+          2 即可启用。
           {onOpenBackendSettings && (
             <>
               {" "}
-              <button className="link-button" type="button" onClick={onOpenBackendSettings}>
+              <button
+                className="link-button"
+                type="button"
+                onClick={onOpenBackendSettings}
+              >
                 打开模型与推理
               </button>
             </>
@@ -186,7 +208,10 @@ interface SettingsPanelProps {
   directoryBusy: boolean;
   onChooseDirectory: () => void;
   onResetDirectory: () => void;
-  onChange: <K extends keyof SettingsValues>(key: K, value: SettingsValues[K]) => void;
+  onChange: <K extends keyof SettingsValues>(
+    key: K,
+    value: SettingsValues[K],
+  ) => void;
   onResetAdvanced: () => void;
   onClose: () => void;
   /** 打开「模型与推理」面板（换模型 / 引擎 / 设备 / 启动参数）。演示模式没有。 */
@@ -234,10 +259,17 @@ export function SettingsPanel({
     <aside className="side-panel settings-panel" aria-label="编辑设置">
       <div className="panel-heading">
         <div>
-          <span className="panel-eyebrow">{page === "basic" ? "写作偏好" : "高级设置"}</span>
+          <span className="panel-eyebrow">
+            {page === "basic" ? "写作偏好" : "高级设置"}
+          </span>
           <h2>{page === "basic" ? "编辑设置" : "参数与键位"}</h2>
         </div>
-        <button className="icon-button panel-close" type="button" onClick={onClose} aria-label="关闭设置面板">
+        <button
+          className="icon-button panel-close"
+          type="button"
+          onClick={onClose}
+          aria-label="关闭设置面板"
+        >
           <Icon name="close" />
         </button>
       </div>
@@ -251,11 +283,21 @@ export function SettingsPanel({
               <span>{directory.path}</span>
             </div>
             <div className="library-folder-actions">
-              <button className="quiet-button quiet-button-accent" type="button" disabled={directoryBusy} onClick={onChooseDirectory}>
+              <button
+                className="quiet-button quiet-button-accent"
+                type="button"
+                disabled={directoryBusy}
+                onClick={onChooseDirectory}
+              >
                 {directoryBusy ? "正在处理…" : "选择文件夹"}
               </button>
               {!directory.isDefault && (
-                <button className="quiet-button" type="button" disabled={directoryBusy} onClick={onResetDirectory}>
+                <button
+                  className="quiet-button"
+                  type="button"
+                  disabled={directoryBusy}
+                  onClick={onResetDirectory}
+                >
                   恢复默认
                 </button>
               )}
@@ -363,7 +405,7 @@ export function SettingsPanel({
           />
           <SwitchSetting
             title="停笔后自动展开"
-            description="候选出现后，停笔达到下面设定的秒数就自动开始展开，不必长按。期间任何按键都会重新计时。"
+            description="候选出现后，停笔达到设定时间，且光标位于段末或句末时自动展开；其他位置只显示候选词。"
             checked={values.expandAuto}
             onToggle={() => onChange("expandAuto", !values.expandAuto)}
           />
@@ -374,10 +416,10 @@ export function SettingsPanel({
               value={values.expandIdleMs}
               {...SETTING_LIMITS.expandIdleMs}
               unit="秒"
-              minLabel="0.25 秒（候选一出就展开）"
+              minLabel="0.25 秒"
               maxLabel="60 秒"
               format={formatSeconds}
-              hint="调到最小就是「总是自动展开」；每轮展开约 5 次短解码，设得太短时连续写作显卡会一直有活干。"
+              hint="每轮展开约 5 次短解码；自动展开仍受段末/句末位置条件限制。"
               onChange={(value) => onChange("expandIdleMs", value)}
             />
           )}
@@ -385,19 +427,33 @@ export function SettingsPanel({
           {onOpenBackendSettings && (
             <div className="setting-block reconfigure-block">
               <span className="setting-title">模型与推理引擎</span>
-              <p className="setting-hint">更换模型文件、推理设备、线程数与上下文长度，或重新运行安装向导。</p>
-              <button className="quiet-button quiet-button-accent" type="button" onClick={onOpenBackendSettings}>
+              <p className="setting-hint">
+                更换模型文件、推理设备、线程数与上下文长度，或重新运行安装向导。
+              </p>
+              <button
+                className="quiet-button quiet-button-accent"
+                type="button"
+                onClick={onOpenBackendSettings}
+              >
                 打开「模型与推理」
               </button>
-              <p className="setting-hint reconfigure-warning">⚠ 应用新配置时模型会重新加载，候选功能会短暂中断。</p>
+              <p className="setting-hint reconfigure-warning">
+                ⚠ 应用新配置时模型会重新加载，候选功能会短暂中断。
+              </p>
             </div>
           )}
 
           {onReplayOnboarding && (
             <div className="setting-block">
               <span className="setting-title">新手引导</span>
-              <p className="setting-hint">忘了哪个功能在哪？两分钟重新过一遍。</p>
-              <button className="quiet-button" type="button" onClick={onReplayOnboarding}>
+              <p className="setting-hint">
+                忘了哪个功能在哪？两分钟重新过一遍。
+              </p>
+              <button
+                className="quiet-button"
+                type="button"
+                onClick={onReplayOnboarding}
+              >
                 重看新手引导
               </button>
             </div>
@@ -407,23 +463,39 @@ export function SettingsPanel({
             <div className="setting-block">
               <span className="setting-title">关于与更新</span>
               <p className="setting-hint">
-                当前版本 v{appVersion ?? "演示模式"}。覆盖安装新版本不会动你的设置、文库和已部署的模型。
+                当前版本 v{appVersion ?? "演示模式"}
+                。覆盖安装新版本不会动你的设置、文库和已部署的模型。
               </p>
-              <button className="quiet-button quiet-button-accent" type="button" disabled={updateBusy} onClick={onCheckUpdate}>
+              <button
+                className="quiet-button quiet-button-accent"
+                type="button"
+                disabled={updateBusy}
+                onClick={onCheckUpdate}
+              >
                 {updateBusy ? "正在检查…" : "检查更新"}
               </button>
             </div>
           )}
 
-          <button className="advanced-entry" type="button" onClick={() => setPage("advanced")}>
+          <button
+            className="advanced-entry"
+            type="button"
+            onClick={() => setPage("advanced")}
+          >
             <span>高级设置</span>
-            <span className="advanced-entry-caption">模型上下文 · 窗口 · 概率软化 · 提醒阈值 · 浮窗淡化 · 键位</span>
+            <span className="advanced-entry-caption">
+              模型上下文 · 窗口 · 概率软化 · 提醒阈值 · 浮窗淡化 · 键位
+            </span>
             <Icon name="chevron" size={16} />
           </button>
         </>
       ) : (
         <>
-          <button className="back-link" type="button" onClick={() => setPage("basic")}>
+          <button
+            className="back-link"
+            type="button"
+            onClick={() => setPage("basic")}
+          >
             ← 返回基本设置
           </button>
 
@@ -479,6 +551,12 @@ export function SettingsPanel({
           />
 
           <h3 className="settings-group-title">候选与提醒</h3>
+          <SwitchSetting
+            title="始终自动展开"
+            description="开启后，只要自动展开已启用且达到停笔时间，光标不在段末/句末时也会展开。关闭时仅在段末或句末自动展开。"
+            checked={values.expandAlways}
+            onToggle={() => onChange("expandAlways", !values.expandAlways)}
+          />
           <RangeSetting
             id="soften-temperature"
             label="概率软化温度"
@@ -570,9 +648,12 @@ export function SettingsPanel({
               if (isHoldKey(value)) onChange("expandKey", value);
             }}
           />
-          {values.expandKey === values.hideKey && values.expandKey !== "Off" && (
-            <p className="setting-hint is-warning">两个键绑成了同一个：长按只会隐藏浮窗，展开短句改用右键菜单或「停笔后自动展开」。</p>
-          )}
+          {values.expandKey === values.hideKey &&
+            values.expandKey !== "Off" && (
+              <p className="setting-hint is-warning">
+                两个键绑成了同一个：长按只会隐藏浮窗，展开短句改用右键菜单或「停笔后自动展开」。
+              </p>
+            )}
           <SelectSetting<HoldKey>
             id="sample-key"
             label="随机取词键"
@@ -583,9 +664,13 @@ export function SettingsPanel({
               if (isHoldKey(value)) onChange("sampleKey", value);
             }}
           />
-          {values.sampleKey !== "Off" && (values.sampleKey === values.hideKey || values.sampleKey === values.expandKey) && (
-            <p className="setting-hint is-warning">随机取词与长按键同键：短按=取词（不再输入这个键本身），长按=隐藏/展开。</p>
-          )}
+          {values.sampleKey !== "Off" &&
+            (values.sampleKey === values.hideKey ||
+              values.sampleKey === values.expandKey) && (
+              <p className="setting-hint is-warning">
+                随机取词与长按键同键：短按=取词（不再输入这个键本身），长按=隐藏/展开。
+              </p>
+            )}
           <RangeSetting
             id="hold-ms"
             label="长按判定时长"
@@ -598,14 +683,19 @@ export function SettingsPanel({
             onChange={(value) => onChange("holdMs", value)}
           />
 
-          <button className="quiet-button reset-button" type="button" onClick={onResetAdvanced}>
+          <button
+            className="quiet-button reset-button"
+            type="button"
+            onClick={onResetAdvanced}
+          >
             恢复高级设置默认值
           </button>
         </>
       )}
 
       <p className="settings-footnote">
-        浮层打开时：1~9 插入 · ↑↓ 选择 · PageUp / PageDown 翻页 · Esc 收起 · 长按隐藏键暂时收起浮窗。Enter 与空格都照常输入，不再被浮层占用。
+        浮层打开时：1~9 插入 · ↑↓ 选择 · PageUp / PageDown 翻页 · Esc 收起 ·
+        长按隐藏键暂时收起浮窗。Enter 与空格都照常输入，不再被浮层占用。
       </p>
     </aside>
   );

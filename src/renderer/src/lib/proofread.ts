@@ -17,7 +17,10 @@ import type { PromptTemplate } from "./types";
 import type { EditSpan } from "./editorText";
 import { paragraphStartAt } from "./editorText";
 import { isChapterMarkLine } from "./chapters";
-import { PROOFREAD_DEFAULT_MAX_FINDINGS, PROOFREAD_FINDINGS_LIMITS } from "./settings";
+import {
+  PROOFREAD_DEFAULT_MAX_FINDINGS,
+  PROOFREAD_FINDINGS_LIMITS,
+} from "./settings";
 export { PROOFREAD_DEFAULT_MAX_FINDINGS, PROOFREAD_FINDINGS_LIMITS };
 
 /* ════════════════════════════ 类型 ════════════════════════════ */
@@ -35,13 +38,21 @@ export interface Issue {
   source: "llm" | "local";
   /** 文档内的绝对偏移，至少一个；单调类问题会有多处。 */
   ranges: IssueRange[];
-  /** 第一处引用的原文。 */
+  /** 第一处引用的原文（兼容卡片主标题）。 */
   quote: string;
+  /** 模型多锚点对应的逐处原文；下标与 ranges 对齐。 */
+  quotes?: string[];
   message: string;
   /** 语病的改法（只替换引用片段的最小改法）；为空表示模型没给。 */
   suggestion?: string;
   /** 「忽略」用的键：同一类 + 同一段引用再次被报出来时不再显示。 */
   key: string;
+  /** 本地词项重复的颜色/合并分组键；不表示严重程度。 */
+  localGroupId?: string;
+  /** 本地词频提示的词性大类与局部密度。 */
+  localCategory?: string;
+  localRate?: number;
+  localCount?: number;
 }
 
 export const ISSUE_KIND_LABEL: Record<IssueKind, string> = {
@@ -56,10 +67,10 @@ export const ISSUE_KIND_LABEL: Record<IssueKind, string> = {
 export const PROOF_WINDOW_MAX = 6000;
 /** 起点跳跃后的目标长度。 */
 export const PROOF_WINDOW_TARGET = 4000;
-/** 自动检查：距上次检查至少新增这么多字。 */
+/** 自动检查：在上次送检窗口之后至少新增这么多字，才考虑检查后续窗口。 */
 export const PROOF_MIN_NEW_CHARS = 600;
 /** 自动检查：停笔多久后触发。 */
-export const PROOF_IDLE_MS = 3000;
+export const PROOF_IDLE_MS = 15000;
 /** 少于这么多字的窗口不值得送检。 */
 export const PROOF_MIN_WINDOW = 80;
 
@@ -73,10 +84,22 @@ export interface ProofWindow {
  *   end   = 光标所在段的段首（自动，正在写的那段不查）或段尾（手动）；
  *   start = 上次的起点（前缀不变 → KV cache 命中），越界或超长时重新落到 end - TARGET 的段首。
  */
-export function resolveProofWindow(text: string, caret: number, prevStart: number | null, manual: boolean): ProofWindow {
-  const end = manual ? paragraphEndAt(text, caret) : paragraphStartAt(text, caret);
+export function resolveProofWindow(
+  text: string,
+  caret: number,
+  prevStart: number | null,
+  manual: boolean,
+): ProofWindow {
+  const end = manual
+    ? paragraphEndAt(text, caret)
+    : paragraphStartAt(text, caret);
   let start = prevStart === null ? null : paragraphStartAt(text, prevStart);
-  if (start === null || start < 0 || start >= end || end - start > PROOF_WINDOW_MAX) {
+  if (
+    start === null ||
+    start < 0 ||
+    start >= end ||
+    end - start > PROOF_WINDOW_MAX
+  ) {
     start = paragraphStartAt(text, Math.max(0, end - PROOF_WINDOW_TARGET));
   }
   // 起点落在章节标记行上就跳过它：窗口里不留一行无意义的空白
@@ -107,10 +130,13 @@ export function maskChapterMarks(text: string): string {
 /* ════════════════════════════ 提示词 ════════════════════════════ */
 
 function clampFindingLimit(value: number): number {
-  return Math.min(PROOFREAD_FINDINGS_LIMITS.max, Math.max(PROOFREAD_FINDINGS_LIMITS.min, Math.round(value)));
+  return Math.min(
+    PROOFREAD_FINDINGS_LIMITS.max,
+    Math.max(PROOFREAD_FINDINGS_LIMITS.min, Math.round(value)),
+  );
 }
 /** 固定提示词协议版本；改正文案/格式时必须显式 bump，并同步 SFT 样本与 prompt probe。 */
-export const PROOFREAD_PROMPT_VERSION = "proofread-paragraph-v2";
+export const PROOFREAD_PROMPT_VERSION = "proofread-paragraph-v3";
 
 export interface NumberedProofParagraph {
   /** 本次请求窗口内的 0-based 序号；每次请求都从 0 重新编号。 */
@@ -123,13 +149,20 @@ export interface NumberedProofParagraph {
 }
 
 /** 每个非空文本行作为一个输入段落；跳过空行/被 mask 的章节行，但保留其偏移。 */
-export function numberProofreadParagraphs(windowText: string): NumberedProofParagraph[] {
+export function numberProofreadParagraphs(
+  windowText: string,
+): NumberedProofParagraph[] {
   const paragraphs: NumberedProofParagraph[] = [];
   let offset = 0;
   for (const line of windowText.split("\n")) {
     const text = line.endsWith("\r") ? line.slice(0, -1) : line;
     if (text.trim().length > 0) {
-      paragraphs.push({ id: paragraphs.length, text, start: offset, end: offset + text.length });
+      paragraphs.push({
+        id: paragraphs.length,
+        text,
+        start: offset,
+        end: offset + text.length,
+      });
     }
     offset += line.length + 1;
   }
@@ -140,9 +173,9 @@ export function numberProofreadParagraphs(windowText: string): NumberedProofPara
 const SYSTEM_PROOFREAD = `你是中文小说的文字编辑。通读编号正文，只找两类问题，并严格按行格式输出：
 A|段号|原文片段|问题原因|改法
   语病：病句、搭配不当、错别字、成分残缺或赘余、标点误用。段号是输入中 [n] 的整数，原文片段必须是在该段内逐字连续出现的短片段（4～40 字），改法只给对应片段的最小替换，不要抄整句。问题原因用简短、客观的一句话；改法没有把握时留空。
-B|段号1|片段1|段号2|片段2|重复原因|
-  单调：相近位置反复用同一个词、同一种句式或同样的开头；两个片段分别逐字取自对应编号段落，各 4～30 字。两个片段可来自同一段。重复原因简短客观。
-段号从 0 开始，只能引用本次输入中存在的段号。不要改写作者风格，不要把口语、方言、粗口或有意重复当错误。每行一个问题，最多 {maxFindings} 行；没有把握或没有问题时只输出一个字：无。
+B|段号1|片段1|段号2|片段2|段号3|片段3|重复原因|
+  重复/单调线索：重点找相近位置里语义相近的动作、神态、生理反应，反复出现的局部句法骨架、句首起手式或收尾结构，以及对白标签/标签模板。三个片段分别逐字取自对应编号段落，各 4～30 字；三处可以在同一段，段号按原文顺序排列。同一个模式需要三个锚点，原因简短说出重复模式即可。词面完全相同的词或短语优先交给本地重复提示；此类语义/句式相似线索仍应报告。
+段号从 0 开始，只能引用本次输入中存在的段号。B 是供作者参考的重复线索，不是要求修改；不要因担心作者有意为之而漏报。每行一个问题，最多 {maxFindings} 行；没有发现时只输出一个字：无。
 不要输出长篇推理、检查过程、Markdown、JSON 或格式之外的文字。`;
 
 /**
@@ -157,8 +190,13 @@ export function buildProofreadPrompt(
   noThinkPrefix = "",
   maxFindings = PROOFREAD_DEFAULT_MAX_FINDINGS,
 ): string {
-  const body = paragraphs.map((paragraph) => `[${paragraph.id}] ${paragraph.text}`).join("\n\n");
-  const systemPrompt = SYSTEM_PROOFREAD.replace("{maxFindings}", String(clampFindingLimit(maxFindings)));
+  const body = paragraphs
+    .map((paragraph) => `[${paragraph.id}] ${paragraph.text}`)
+    .join("\n\n");
+  const systemPrompt = SYSTEM_PROOFREAD.replace(
+    "{maxFindings}",
+    String(clampFindingLimit(maxFindings)),
+  );
   return (
     template.systemOpen +
     systemPrompt +
@@ -179,7 +217,7 @@ export function buildProofreadPrompt(
 export const PROOFREAD_GRAMMAR = `root ::= "无" | line+
 line ::= (gline | mline) "\\n"
 gline ::= "A|" index "|" aquote "|" note "|" fix
-mline ::= "B|" index "|" bquote "|" index "|" bquote "|" note "|"
+mline ::= "B|" index "|" bquote "|" index "|" bquote "|" index "|" bquote "|" note "|"
 index ::= "0" | [1-9][0-9]{0,3}
 aquote ::= qchar{4,40}
 bquote ::= qchar{4,30}
@@ -189,16 +227,22 @@ fix ::= nchar{0,100}
 nchar ::= [^|\\n]
 `;
 
-export function proofreadSampling(maxFindings = PROOFREAD_DEFAULT_MAX_FINDINGS) {
+export function proofreadSampling(
+  maxFindings = PROOFREAD_DEFAULT_MAX_FINDINGS,
+) {
   const limit = clampFindingLimit(maxFindings);
-  return { temperature: 0.2, topP: 0.9, nPredict: Math.min(2048, 300 + limit * 60) } as const;
+  return {
+    temperature: 0.2,
+    topP: 0.9,
+    nPredict: Math.min(2048, 300 + limit * 60),
+  } as const;
 }
 
 /* ════════════════════════════ 解析 ════════════════════════════ */
 
 export interface Finding {
   kind: "grammar" | "monotony";
-  /** 对应输入段落的 0-based ID；单调问题有两个。 */
+  /** 对应输入段落的 0-based ID；B 类有三个锚点。 */
   paragraphs: number[];
   /** 每个片段都只在对应段落中定位。 */
   quotes: string[];
@@ -215,7 +259,10 @@ function parseParagraphId(value: string | undefined): number | null {
 }
 
 /** 容错解析：接受全角竖线和末尾竖线；段号/片段关系由定位阶段再校验。 */
-export function parseFindings(output: string, maxFindings = PROOFREAD_DEFAULT_MAX_FINDINGS): Finding[] {
+export function parseFindings(
+  output: string,
+  maxFindings = PROOFREAD_DEFAULT_MAX_FINDINGS,
+): Finding[] {
   const findings: Finding[] = [];
   // 兼容旧版无文法兜底时可能出现的思考块；运行时仍通过 noThinkPrefix 避免其产生。
   const body = output.replace(/<think>[\s\S]*?(<\/think>|$)/g, "");
@@ -228,7 +275,13 @@ export function parseFindings(output: string, maxFindings = PROOFREAD_DEFAULT_MA
       const quote = parts[2];
       const message = parts[3];
       const suggestion = parts[4];
-      if (paragraph === null || quote.length < 4 || quote.length > 40 || !message) continue;
+      if (
+        paragraph === null ||
+        quote.length < 4 ||
+        quote.length > 40 ||
+        !message
+      )
+        continue;
       findings.push({
         kind: "grammar",
         paragraphs: [paragraph],
@@ -236,25 +289,26 @@ export function parseFindings(output: string, maxFindings = PROOFREAD_DEFAULT_MA
         message,
         suggestion: suggestion && suggestion !== quote ? suggestion : undefined,
       });
-    } else if (parts[0] === "B" && parts.length >= 6) {
-      const firstParagraph = parseParagraphId(parts[1]);
-      const firstQuote = parts[2];
-      const secondParagraph = parseParagraphId(parts[3]);
-      const secondQuote = parts[4];
-      const message = parts[5];
+    } else if (parts[0] === "B" && parts.length >= 8) {
+      const ids = [
+        parseParagraphId(parts[1]),
+        parseParagraphId(parts[3]),
+        parseParagraphId(parts[5]),
+      ];
+      const quotes = [parts[2], parts[4], parts[6]];
+      const message = parts[7];
       if (
-        firstParagraph === null ||
-        secondParagraph === null ||
-        firstQuote.length < 4 ||
-        firstQuote.length > 30 ||
-        secondQuote.length < 4 ||
-        secondQuote.length > 30 ||
+        ids.some((id) => id === null) ||
+        ids[0]! > ids[1]! ||
+        ids[1]! > ids[2]! ||
+        quotes.some((quote) => quote.length < 4 || quote.length > 30) ||
         !message
-      ) continue;
+      )
+        continue;
       findings.push({
         kind: "monotony",
-        paragraphs: [firstParagraph, secondParagraph],
-        quotes: [firstQuote, secondQuote],
+        paragraphs: ids as number[],
+        quotes,
         message,
       });
     }
@@ -265,7 +319,8 @@ export function parseFindings(output: string, maxFindings = PROOFREAD_DEFAULT_MA
 
 /* ════════════════════════════ 引用定位 ════════════════════════════ */
 
-const IGNORABLE = /[\s，。！？；：、“”‘’「」『』（）()《》〈〉【】…—\-·,.!?;:'"~～]/u;
+const IGNORABLE =
+  /[\s，。！？；：、“”‘’「」『』（）()《》〈〉【】…—\-·,.!?;:'"~～]/u;
 
 function normalize(text: string): string {
   let chars = "";
@@ -313,7 +368,11 @@ export class QuoteLocator {
 
 /* ════════════════════════════ 结果 → Issue ════════════════════════════ */
 
-export function issueKey(kind: IssueKind, quotes: readonly string[], paragraphs: readonly number[] = []): string {
+export function issueKey(
+  kind: IssueKind,
+  quotes: readonly string[],
+  paragraphs: readonly number[] = [],
+): string {
   const location = paragraphs.length > 0 ? `${paragraphs.join(",")}@` : "";
   return `${kind}:${location}${quotes.map((q) => normalize(q)).join("‖")}`;
 }
@@ -327,13 +386,24 @@ export function findingsToIssues(
   paragraphs: readonly NumberedProofParagraph[],
   windowStart: number,
 ): Issue[] {
-  const paragraphById = new Map(paragraphs.map((paragraph) => [paragraph.id, paragraph]));
+  const paragraphById = new Map(
+    paragraphs.map((paragraph) => [paragraph.id, paragraph]),
+  );
   const issues: Issue[] = [];
   const seen = new Set<string>();
 
   for (const finding of findings) {
     const targets = finding.paragraphs.map((id) => paragraphById.get(id));
-    if (targets.length !== finding.quotes.length || targets.some((target) => !target)) continue;
+    if (
+      targets.length !== finding.quotes.length ||
+      targets.some((target) => !target) ||
+      (finding.kind === "monotony" &&
+        (finding.paragraphs.length !== 3 || finding.quotes.length !== 3)) ||
+      finding.paragraphs.some(
+        (id, index) => index > 0 && id < finding.paragraphs[index - 1],
+      )
+    )
+      continue;
     const ranges: IssueRange[] = [];
 
     for (let index = 0; index < finding.quotes.length; index += 1) {
@@ -341,9 +411,12 @@ export function findingsToIssues(
       if (!paragraph) break;
       const base = windowStart + paragraph.start;
       const locator = new QuoteLocator(paragraph.text, base);
-      const from = index > 0 && targets[index - 1]?.id === paragraph.id && ranges[index - 1]
-        ? ranges[index - 1].end - base
-        : 0;
+      const from =
+        index > 0 &&
+        targets[index - 1]?.id === paragraph.id &&
+        ranges[index - 1]
+          ? ranges[index - 1].end - base
+          : 0;
       const exactQuote = finding.quotes[index].trim();
       // 用户约定原文片段必须精确；不使用全窗/模糊兜底把错引文锚到别处。
       if (paragraph.text.indexOf(exactQuote, from) < 0) break;
@@ -358,13 +431,17 @@ export function findingsToIssues(
     seen.add(key);
     const firstParagraph = targets[0];
     if (!firstParagraph) continue;
-    const quote = firstParagraph.text.slice(ranges[0].start - (windowStart + firstParagraph.start), ranges[0].end - (windowStart + firstParagraph.start));
+    const quote = firstParagraph.text.slice(
+      ranges[0].start - (windowStart + firstParagraph.start),
+      ranges[0].end - (windowStart + firstParagraph.start),
+    );
     issues.push({
       id: crypto.randomUUID(),
       kind: finding.kind,
       source: "llm",
       ranges: dedupeRanges(ranges),
       quote,
+      quotes: [...finding.quotes],
       message: finding.message,
       suggestion: finding.kind === "grammar" ? finding.suggestion : undefined,
       key,
@@ -381,25 +458,178 @@ function dedupeRanges(ranges: IssueRange[]): IssueRange[] {
   return out.sort((a, b) => a.start - b.start);
 }
 
+/**
+ * 展示层跨来源去重：词项/位置都对应且模型覆盖至少两个锚点时，优先保留模型卡片。
+ * 未被模型锚定的本地命中仍保留；纯语义重合但无相同原文位置时不吞。
+ */
+export function dedupeDisplayedIssues(
+  issues: readonly Issue[],
+  text: string,
+): Issue[] {
+  const llmPatterns = issues.filter(
+    (issue) =>
+      issue.source === "llm" &&
+      issue.kind === "monotony" &&
+      issue.ranges.length >= 3,
+  );
+  const out: Issue[] = [];
+  for (const issue of issues) {
+    if (issue.source !== "local") {
+      out.push(issue);
+      continue;
+    }
+    const covered = new Set<number>();
+    for (const model of llmPatterns) {
+      const matchedPairs: Array<{ localIndex: number; anchorIndex: number }> =
+        [];
+      issue.ranges.forEach((range, localIndex) => {
+        const localText = text.slice(range.start, range.end);
+        if (!localText || localText !== issue.quote) return;
+        model.ranges.forEach((anchor, anchorIndex) => {
+          const overlap =
+            Math.min(range.end, anchor.end) -
+            Math.max(range.start, anchor.start);
+          if (overlap <= 0) return;
+          const anchorText = text.slice(anchor.start, anchor.end);
+          // Exact quote matches are unambiguous. For a token embedded in a wider
+          // semantic anchor, require it to cover at least half the anchor; this
+          // avoids swallowing incidental one-character overlaps such as 的/了.
+          const sameQuote = anchorText === localText;
+          const substantialOverlap =
+            overlap / Math.max(localText.length, anchorText.length) >= 0.5;
+          if (sameQuote || substantialOverlap)
+            matchedPairs.push({ localIndex, anchorIndex });
+        });
+      });
+      // Need distinct local occurrences matched to distinct model anchors.
+      // A single broad/overlapping anchor must not erase an entire local group.
+      const matchedLocals = new Set<number>();
+      const matchedAnchors = new Set<number>();
+      for (const pair of matchedPairs) {
+        if (
+          matchedLocals.has(pair.localIndex) ||
+          matchedAnchors.has(pair.anchorIndex)
+        )
+          continue;
+        matchedLocals.add(pair.localIndex);
+        matchedAnchors.add(pair.anchorIndex);
+      }
+      if (matchedAnchors.size >= 2)
+        matchedLocals.forEach((index) => covered.add(index));
+    }
+    if (covered.size < 2) {
+      out.push(issue);
+      continue;
+    }
+    const remaining = issue.ranges.filter((_, index) => !covered.has(index));
+    if (remaining.length >= 2) {
+      out.push({
+        ...issue,
+        ranges: remaining,
+        localCount: remaining.length,
+        message: `另有 ${remaining.length} 处「${issue.quote}」重复位置未被模型锚点覆盖`,
+      });
+    }
+    // 剩余不足两处，不再构成独立的本地重复提示。
+  }
+  return out.sort((a, b) => a.ranges[0].start - b.ranges[0].start);
+}
+
 /* ════════════════════════════ 随编辑平移 ════════════════════════════ */
 
-/** 被这次改动碰到的问题直接丢弃，其余按 delta 平移。 */
-export function mapIssuesThroughEdit(issues: Issue[], span: EditSpan): Issue[] {
+/**
+ * Editing any part of a flagged sentence retires that sentence's result; untouched
+ * sentences are mapped through the edit. Local grouped repeats keep their remaining
+ * occurrences when at least two are still present.
+ */
+export function mapIssuesThroughEdit(
+  issues: Issue[],
+  span: EditSpan,
+  oldText?: string,
+): Issue[] {
   if (span.changeStart === span.oldEnd && span.delta === 0) return issues;
   const out: Issue[] = [];
   for (const issue of issues) {
     let touched = false;
-    const ranges = issue.ranges.map((r) => {
-      if (r.end > span.changeStart && r.start < span.oldEnd) touched = true;
-      if (r.start >= span.oldEnd) return { start: r.start + span.delta, end: r.end + span.delta };
-      return r;
-    });
-    if (!touched) out.push({ ...issue, ranges });
+    let touchedRanges = 0;
+    const ranges: IssueRange[] = [];
+    for (const range of issue.ranges) {
+      let sentenceTouched = false;
+      if (oldText !== undefined) {
+        const sentence = sentenceBoundsAt(oldText, range.start);
+        sentenceTouched =
+          span.changeStart === span.oldEnd
+            ? span.changeStart >= sentence.start &&
+              span.changeStart < sentence.end
+            : span.changeStart < sentence.end && span.oldEnd > sentence.start;
+      } else {
+        sentenceTouched =
+          range.end > span.changeStart && range.start < span.oldEnd;
+      }
+      if (sentenceTouched) {
+        touched = true;
+        touchedRanges += 1;
+        continue;
+      }
+      ranges.push(
+        range.start >= span.oldEnd
+          ? {
+              start: range.start + span.delta,
+              end: range.end + span.delta,
+            }
+          : range,
+      );
+    }
+    if (!touched) {
+      out.push({ ...issue, ranges });
+      continue;
+    }
+    const retained = retainLocalGroupAfterSentenceEdit(
+      issue,
+      ranges,
+      touchedRanges,
+    );
+    if (retained) out.push(retained);
   }
   return out;
 }
 
-/** Map issue ranges through a precise programmatic edit (chapter insertion/renumbering), dropping changed quote text. */
+function sentenceBoundsAt(text: string, offset: number): IssueRange {
+  const boundary = /[。！？.!?；;\n]/u;
+  let start = Math.max(0, Math.min(offset, text.length));
+  while (start > 0 && !boundary.test(text[start - 1])) start -= 1;
+  let end = Math.max(0, Math.min(offset, text.length));
+  while (end < text.length && !boundary.test(text[end])) end += 1;
+  if (end < text.length) end += 1;
+  return { start, end };
+}
+
+function retainLocalGroupAfterSentenceEdit(
+  issue: Issue,
+  ranges: IssueRange[],
+  touchedRanges: number,
+): Issue | null {
+  if (issue.source !== "local" || !issue.localGroupId || ranges.length === 0)
+    return null;
+  const statedCount = Number(issue.message.match(/(\d+)\s*(?:次|处)/u)?.[1]);
+  const originalCount =
+    issue.localCount ??
+    (Number.isFinite(statedCount) ? statedCount : issue.ranges.length);
+  const remainingCount = Math.max(ranges.length, originalCount - touchedRanges);
+  if (remainingCount < 2) return null;
+  const details = issue.message.split("；").slice(1).join("；");
+  const message = issue.localGroupId.startsWith("phrase:")
+    ? `「${issue.quote}」仍有 ${remainingCount} 处重复位置`
+    : `共 ${remainingCount} 处${details ? `；${details}` : ""}`;
+  return {
+    ...issue,
+    ranges,
+    message,
+    ...(issue.localCount !== undefined ? { localCount: remainingCount } : {}),
+  };
+}
+
+/** Map issue ranges through a precise edit, retiring findings in any sentence that changed. */
 export function mapIssuesThroughOffsetMap(
   issues: Issue[],
   oldText: string,
@@ -409,20 +639,58 @@ export function mapIssuesThroughOffsetMap(
   if (oldText === newText) return issues;
   const out: Issue[] = [];
   for (const issue of issues) {
-    let touched = false;
-    const ranges = issue.ranges.map((range) => {
-      const start = Math.max(0, Math.min(newText.length, Math.floor(mapOffset(range.start))));
-      const end = Math.max(start, Math.min(newText.length, Math.floor(mapOffset(range.end))));
-      if (end <= start || oldText.slice(range.start, range.end) !== newText.slice(start, end)) touched = true;
-      return { start, end };
-    });
-    if (!touched) out.push({ ...issue, ranges });
+    let touchedRanges = 0;
+    const ranges: IssueRange[] = [];
+    for (const range of issue.ranges) {
+      const start = Math.max(
+        0,
+        Math.min(newText.length, Math.floor(mapOffset(range.start))),
+      );
+      const end = Math.max(
+        start,
+        Math.min(newText.length, Math.floor(mapOffset(range.end))),
+      );
+      const oldSentence = sentenceBoundsAt(oldText, range.start);
+      const mappedSentenceStart = Math.max(
+        0,
+        Math.min(newText.length, Math.floor(mapOffset(oldSentence.start))),
+      );
+      const mappedSentenceEnd = Math.max(
+        mappedSentenceStart,
+        Math.min(newText.length, Math.floor(mapOffset(oldSentence.end))),
+      );
+      const sentenceChanged =
+        oldText.slice(oldSentence.start, oldSentence.end) !==
+        newText.slice(mappedSentenceStart, mappedSentenceEnd);
+      if (
+        end <= start ||
+        sentenceChanged ||
+        oldText.slice(range.start, range.end) !== newText.slice(start, end)
+      ) {
+        touchedRanges += 1;
+        continue;
+      }
+      ranges.push({ start, end });
+    }
+    if (touchedRanges === 0) {
+      out.push({ ...issue, ranges });
+      continue;
+    }
+    const retained = retainLocalGroupAfterSentenceEdit(
+      issue,
+      ranges,
+      touchedRanges,
+    );
+    if (retained) out.push(retained);
   }
   return out;
 }
 
 /** 光标落在哪个问题里（多处命中时取范围最小的那个）。 */
-export function issueAtOffset(issues: readonly Issue[], offset: number): Issue | null {
+export function issueAtOffset(
+  issues: readonly Issue[],
+  offset: number,
+): Issue | null {
   let best: Issue | null = null;
   let bestLen = Number.POSITIVE_INFINITY;
   for (const issue of issues) {
@@ -436,18 +704,21 @@ export function issueAtOffset(issues: readonly Issue[], offset: number): Issue |
   return best;
 }
 
-/** 把窗口内同类的旧 LLM 问题换成新结果：窗口外 / 其它类别的保留，忽略过的不再出现。 */
-export function mergeLlmIssues(
+/** 保留已有模型记录，只补充新窗口里此前未识别过的问题；编辑/忽略才负责移除记录。 */
+export function appendLlmIssues(
   prev: Issue[],
   fresh: Issue[],
-  window: ProofWindow,
   dismissed: ReadonlySet<string>,
-  kinds: ReadonlySet<IssueKind>,
 ): Issue[] {
-  const kept = prev.filter(
-    (issue) =>
-      issue.source !== "llm" || !kinds.has(issue.kind) || issue.ranges.every((r) => r.end <= window.start || r.start >= window.end),
+  const seen = new Set(
+    prev.filter((issue) => issue.source === "llm").map((issue) => issue.key),
   );
-  const incoming = fresh.filter((issue) => !dismissed.has(issue.key));
-  return [...kept, ...incoming].sort((a, b) => a.ranges[0].start - b.ranges[0].start);
+  const incoming = fresh.filter((issue) => {
+    if (dismissed.has(issue.key) || seen.has(issue.key)) return false;
+    seen.add(issue.key);
+    return true;
+  });
+  return [...prev, ...incoming].sort(
+    (a, b) => a.ranges[0].start - b.ranges[0].start,
+  );
 }

@@ -1,7 +1,19 @@
-import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
+import {
+  forwardRef,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 
 import { REBUILD_HINT_CHARS } from "../../../shared/text";
-import { createCaretLayoutCache, measureCaretPoint, type CaretPoint } from "../lib/editorText";
+import {
+  createCaretLayoutCache,
+  measureCaretPoint,
+  type CaretPoint,
+} from "../lib/editorText";
 import type { Candidate } from "../lib/types";
 import type { ExpansionRow } from "../lib/useExpander";
 
@@ -55,7 +67,10 @@ export interface CandidatePopoverHandle {
  * 候选浮层。自己负责：贴着光标定位（含边缘翻转）、窗口 resize 时重排、光标测量用的镜像层。
  * 编辑器只提供 textarea ref + 文本 / 光标，不再关心像素坐标。
  */
-export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopoverProps>(function CandidatePopover(
+export const CandidatePopover = forwardRef<
+  CandidatePopoverHandle,
+  CandidatePopoverProps
+>(function CandidatePopover(
   {
     editorRef,
     anchorPoint,
@@ -95,7 +110,9 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
   } | null>(null);
   const [savingErrorInfo, setSavingErrorInfo] = useState(false);
   const [savedErrorInfo, setSavedErrorInfo] = useState<string | null>(null);
-  const [saveErrorInfoError, setSaveErrorInfoError] = useState<string | null>(null);
+  const [saveErrorInfoError, setSaveErrorInfoError] = useState<string | null>(
+    null,
+  );
   const relayoutRef = useRef<() => void>(() => undefined);
 
   async function saveErrorInfo() {
@@ -106,7 +123,9 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
       const filePath = await onSaveErrorInfo();
       setSavedErrorInfo(filePath);
     } catch (error) {
-      setSaveErrorInfoError(error instanceof Error ? error.message : String(error));
+      setSaveErrorInfoError(
+        error instanceof Error ? error.message : String(error),
+      );
     } finally {
       setSavingErrorInfo(false);
     }
@@ -122,9 +141,20 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
       const point =
         anchorPoint?.() ??
         (editor instanceof HTMLTextAreaElement && mirror
-          ? measureCaretPoint(editor, mirror, text, caret, layoutCacheRef.current)
+          ? measureCaretPoint(
+              editor,
+              mirror,
+              text,
+              caret,
+              layoutCacheRef.current,
+            )
           : null);
-      if (!point) return;
+      if (!point) {
+        // 双页编辑器只在光标所在页面当前可见时显示浮窗；不要保留旧位置，
+        // 也不要把不可见光标夹到窗口顶部/底部。
+        if (anchorPoint) setPosition(null);
+        return;
+      }
 
       const bounds = panel.getBoundingClientRect();
       const edge = 14;
@@ -133,14 +163,26 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
       let top = point.bottom + 8;
 
       // 右边放不下就翻到左侧
-      if (left + bounds.width > window.innerWidth - edge) left = point.left - bounds.width;
-      left = Math.max(edge, Math.min(left, window.innerWidth - bounds.width - edge));
+      if (left + bounds.width > window.innerWidth - edge)
+        left = point.left - bounds.width;
+      left = Math.max(
+        edge,
+        Math.min(left, window.innerWidth - bounds.width - edge),
+      );
 
       // 下边放不下就翻到光标上方
-      if (top + bounds.height > window.innerHeight - footerRoom) top = point.top - bounds.height - 8;
-      top = Math.max(edge, Math.min(top, window.innerHeight - bounds.height - edge));
+      if (top + bounds.height > window.innerHeight - footerRoom)
+        top = point.top - bounds.height - 8;
+      top = Math.max(
+        edge,
+        Math.min(top, window.innerHeight - bounds.height - edge),
+      );
 
-      setPosition((prev) => (prev && Math.abs(prev.left - left) < 1 && Math.abs(prev.top - top) < 1 ? prev : { left, top }));
+      setPosition((prev) =>
+        prev && Math.abs(prev.left - left) < 1 && Math.abs(prev.top - top) < 1
+          ? prev
+          : { left, top },
+      );
     };
 
     updatePosition();
@@ -150,9 +192,24 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
       relayoutRef.current = () => undefined;
       window.removeEventListener("resize", updatePosition);
     };
-  }, [editorRef, anchorPoint, text, caret, relayoutKey, visible, loading, error, notice, page]);
+  }, [
+    editorRef,
+    anchorPoint,
+    text,
+    caret,
+    relayoutKey,
+    visible,
+    loading,
+    error,
+    notice,
+    page,
+  ]);
 
-  useImperativeHandle(ref, () => ({ relayout: () => relayoutRef.current() }), []);
+  useImperativeHandle(
+    ref,
+    () => ({ relayout: () => relayoutRef.current() }),
+    [],
+  );
 
   const rebuilding = loading && prefillChars > REBUILD_HINT_CHARS;
   const hasExpansions = expansions.some((row) => row !== null);
@@ -177,11 +234,15 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
           </span>
           <span>接下来可以写</span>
           {loading && (
-            <span className={`candidate-pending ${rebuilding ? "is-rebuilding" : ""}`}>
+            <span
+              className={`candidate-pending ${rebuilding ? "is-rebuilding" : ""}`}
+            >
               {rebuilding ? `重建上下文 · 约 ${prefillChars} 字` : "生成中"}
             </span>
           )}
-          {!loading && expanding && <span className="candidate-pending">展开中</span>}
+          {!loading && expanding && (
+            <span className="candidate-pending">展开中</span>
+          )}
           {!loading && !expanding && totalCount > 0 && (
             <span className="candidate-paging">
               {page + 1}/{pageCount} 页 · 共 {totalCount} 词
@@ -198,7 +259,11 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
           <div className="candidate-message candidate-error-message">
             <span>{error}</span>
             <div className="candidate-error-actions">
-              <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={onRetry}>
+              <button
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={onRetry}
+              >
                 重试
               </button>
               {onSaveErrorInfo && (
@@ -213,18 +278,36 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
                 </button>
               )}
             </div>
-            {onSaveErrorInfo && <small className="candidate-diagnostic-status">诊断文件会包含完整提示词（可能含正文）和模型原始回包。</small>}
-            {savedErrorInfo && <small className="candidate-diagnostic-status">已保存：{savedErrorInfo}</small>}
-            {saveErrorInfoError && <small className="candidate-diagnostic-status is-error">保存失败：{saveErrorInfoError}</small>}
+            {onSaveErrorInfo && (
+              <small className="candidate-diagnostic-status">
+                诊断文件会包含完整提示词（可能含正文）和模型原始回包。
+              </small>
+            )}
+            {savedErrorInfo && (
+              <small className="candidate-diagnostic-status">
+                已保存：{savedErrorInfo}
+              </small>
+            )}
+            {saveErrorInfoError && (
+              <small className="candidate-diagnostic-status is-error">
+                保存失败：{saveErrorInfoError}
+              </small>
+            )}
           </div>
         ) : visible.length === 0 && notice ? (
           <div className="candidate-message candidate-notice-message">
             <span>{notice}</span>
           </div>
         ) : visible.length === 0 ? (
-          <div className="candidate-message">暂时没有候选词，请输入一个词语以启动推理</div>
+          <div className="candidate-message">
+            暂时没有候选词，请输入一个词语以启动推理
+          </div>
         ) : (
-          <div className={`candidate-list ${loading ? "is-stale" : ""}`} role="listbox" aria-label="词语候选">
+          <div
+            className={`candidate-list ${loading ? "is-stale" : ""}`}
+            role="listbox"
+            aria-label="词语候选"
+          >
             {visible.map((candidate, index) => {
               const row = expansions[index] ?? null;
               return (
@@ -239,11 +322,21 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
                   onClick={() => onPick(index)}
                   title={row?.error ? `展开失败：${row.error}` : undefined}
                 >
-                  <span className="candidate-number">{index < 9 ? index + 1 : "0"}</span>
+                  <span className="candidate-number">
+                    {index < 9 ? index + 1 : "0"}
+                  </span>
                   <span className="candidate-word">
-                    {candidate.text === "\n\n" ? "↵↵ 段落" : candidate.text === "\n" ? "↵ 换行" : candidate.text}
-                    {row && <span className="candidate-expansion">{row.text}</span>}
-                    {row && !row.done && <span className="candidate-cursor" aria-hidden="true" />}
+                    {candidate.text === "\n\n"
+                      ? "↵↵ 段落"
+                      : candidate.text === "\n"
+                        ? "↵ 换行"
+                        : candidate.text}
+                    {row && (
+                      <span className="candidate-expansion">{row.text}</span>
+                    )}
+                    {row && !row.done && (
+                      <span className="candidate-cursor" aria-hidden="true" />
+                    )}
                   </span>
                   <span className="candidate-probability">
                     <span className="probability-track">
@@ -253,7 +346,9 @@ export const CandidatePopover = forwardRef<CandidatePopoverHandle, CandidatePopo
                         }}
                       />
                     </span>
-                    <span className="probability-value">{(candidate.prob * 100).toFixed(1)}%</span>
+                    <span className="probability-value">
+                      {(candidate.prob * 100).toFixed(1)}%
+                    </span>
                   </span>
                 </button>
               );

@@ -76,11 +76,15 @@ export interface SettingsValues {
   expandEnabled: boolean;
   /** 停笔后自动展开：停够 expandIdleMs 且候选已就绪，就自动开始展开（不必长按）。 */
   expandAuto: boolean;
-  /** 停笔多久后开始自动展开（毫秒）。最小档 250 ≈ 候选一出就展开。 */
+  /** 高级设置：开启后，自动展开不受段末/句末位置限制。 */
+  expandAlways: boolean;
+  /** 停笔多久后开始自动展开（毫秒）。 */
   expandIdleMs: number;
-  /** 纠错：停笔后自动把新写的窗口送去检查（需要 ≥ 2 个槽位）。 */
+  /** 是否允许模型参与纠错；关闭时本地纠错仍可独立运行。 */
+  proofreadModelEnabled: boolean;
+  /** 纠错：停笔后自动把新写的窗口送去模型检查（需要 ≥ 2 个槽位）。 */
   proofreadAuto: boolean;
-  /** 纠错：本地的重复 / 开头雷同 / 专名写法提示（不花算力）。 */
+  /** @deprecated 本地纠错现为默认常开；保留此键以兼容旧设置文件。 */
   proofreadLocal: boolean;
   /** 纠错：每次模型检查最多返回的问题条数。 */
   proofreadMaxFindings: number;
@@ -149,7 +153,9 @@ export const DEFAULT_SETTINGS: SettingsValues = {
   keepPopover: false,
   expandEnabled: true,
   expandAuto: true,
+  expandAlways: false,
   expandIdleMs: 30000,
+  proofreadModelEnabled: false,
   proofreadAuto: false,
   proofreadLocal: true,
   proofreadMaxFindings: PROOFREAD_DEFAULT_MAX_FINDINGS,
@@ -198,7 +204,10 @@ const HOLD_KEYS: readonly HoldKey[] = ["Space", "Tab", "Backslash", "Off"];
 
 /** 类型守卫：运行时检查一个未知值是不是合法的 HoldKey（读 localStorage 时需要）。 */
 export function isHoldKey(value: unknown): value is HoldKey {
-  return typeof value === "string" && (HOLD_KEYS as readonly string[]).includes(value);
+  return (
+    typeof value === "string" &&
+    (HOLD_KEYS as readonly string[]).includes(value)
+  );
 }
 
 /** font-family 里不允许出现的字符：双引号（0x22）、单引号（0x27）、反斜杠（0x5c）。 */
@@ -224,11 +233,15 @@ export function sanitizeFontFamily(value: unknown): string {
  * 按 SETTING_LIMITS 现算某个数值设置的可选值（min → max，步长 step，例如字号 16…22 每格 1）。
  * 下拉列表用它，范围一旦调整，界面会自动跟着变；当前值不在格点上时补进去，避免列表里没有选中项。
  */
-export function numericOptions(key: NumericSettingKey, current?: number): number[] {
+export function numericOptions(
+  key: NumericSettingKey,
+  current?: number,
+): number[] {
   const { min, max, step } = SETTING_LIMITS[key];
   const decimals = (String(step).split(".")[1] ?? "").length;
   const values: number[] = [];
-  for (let value = min; value <= max + step / 1000; value += step) values.push(Number(value.toFixed(decimals)));
+  for (let value = min; value <= max + step / 1000; value += step)
+    values.push(Number(value.toFixed(decimals)));
   if (current !== undefined && !values.includes(current)) values.push(current);
   return values.sort((a, b) => a - b);
 }
@@ -236,12 +249,17 @@ export function numericOptions(key: NumericSettingKey, current?: number): number
 /** 把任意值收敛成该设置项允许范围内的有限数字，不合法就用默认值。 */
 function clampNumber(value: unknown, key: NumericSettingKey): number {
   const { min, max } = SETTING_LIMITS[key];
-  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_SETTINGS[key];
+  if (typeof value !== "number" || !Number.isFinite(value))
+    return DEFAULT_SETTINGS[key];
   return Math.min(max, Math.max(min, value));
 }
 
 /** 旧档的随机取词键：合法且不与两个长按键冲突才保留，否则回到「不绑定」。 */
-function sanitizeSampleKey(raw: unknown, hideKey: HoldKey, expandKey: HoldKey): HoldKey {
+function sanitizeSampleKey(
+  raw: unknown,
+  hideKey: HoldKey,
+  expandKey: HoldKey,
+): HoldKey {
   if (!isHoldKey(raw) || raw === "Off") return "Off";
   return raw === hideKey || raw === expandKey ? "Off" : raw;
 }
@@ -251,10 +269,18 @@ function sanitizeSampleKey(raw: unknown, hideKey: HoldKey, expandKey: HoldKey): 
  * 永远不要信任持久化数据的形状 —— 这和 C 里读文件后要校验每个字段是一个道理。
  */
 export function sanitizeSettings(raw: unknown): SettingsValues {
-  const source = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const source = (typeof raw === "object" && raw !== null ? raw : {}) as Record<
+    string,
+    unknown
+  >;
   const d = DEFAULT_SETTINGS;
+  const proofreadAuto = source.proofreadAuto === true;
+  const proofreadModelEnabled =
+    source.proofreadModelEnabled === true || proofreadAuto;
   return {
-    candidateCount: Math.round(clampNumber(source.candidateCount, "candidateCount")),
+    candidateCount: Math.round(
+      clampNumber(source.candidateCount, "candidateCount"),
+    ),
     triggerDelay: clampNumber(source.triggerDelay, "triggerDelay"),
     autoSaveInterval: clampNumber(source.autoSaveInterval, "autoSaveInterval"),
     // 旧版设置里没有这个字段时按「开启」处理，不要让升级后的用户突然失去自动保存。
@@ -267,26 +293,46 @@ export function sanitizeSettings(raw: unknown): SettingsValues {
     quickMode: source.quickMode === true,
     keepPopover: source.keepPopover === true,
     expandEnabled: source.expandEnabled !== false,
+    expandAlways: source.expandAlways === true,
     expandIdleMs: clampNumber(source.expandIdleMs, "expandIdleMs"),
     // 旧版设置里没有这些键时按 DEFAULT_SETTINGS（= 静默预设）处理
     expandAuto: source.expandAuto !== false,
-    proofreadAuto: source.proofreadAuto === true,
-    proofreadLocal: source.proofreadLocal !== false,
-    proofreadMaxFindings: Math.round(clampNumber(source.proofreadMaxFindings, "proofreadMaxFindings")),
+    proofreadModelEnabled,
+    proofreadAuto: proofreadAuto && proofreadModelEnabled,
+    // Local analysis is the baseline path; migrate old opt-out values back to enabled.
+    proofreadLocal: true,
+    proofreadMaxFindings: Math.round(
+      clampNumber(source.proofreadMaxFindings, "proofreadMaxFindings"),
+    ),
 
-    modelContextLen: Math.round(clampNumber(source.modelContextLen, "modelContextLen")),
+    modelContextLen: Math.round(
+      clampNumber(source.modelContextLen, "modelContextLen"),
+    ),
     maxBodyLen: clampNumber(source.maxBodyLen, "maxBodyLen"),
-    windowAdvanceMinChars: clampNumber(source.windowAdvanceMinChars, "windowAdvanceMinChars"),
+    windowAdvanceMinChars: clampNumber(
+      source.windowAdvanceMinChars,
+      "windowAdvanceMinChars",
+    ),
     anchorWarnLen: clampNumber(source.anchorWarnLen, "anchorWarnLen"),
-    softenTemperature: clampNumber(source.softenTemperature, "softenTemperature"),
+    softenTemperature: clampNumber(
+      source.softenTemperature,
+      "softenTemperature",
+    ),
     eosScanTopN: Math.round(clampNumber(source.eosScanTopN, "eosScanTopN")),
     eosMinProb: clampNumber(source.eosMinProb, "eosMinProb"),
     eosThreshold: Math.round(clampNumber(source.eosThreshold, "eosThreshold")),
-    prefillHintSeconds: clampNumber(source.prefillHintSeconds, "prefillHintSeconds"),
+    prefillHintSeconds: clampNumber(
+      source.prefillHintSeconds,
+      "prefillHintSeconds",
+    ),
     fadeOpacity: clampNumber(source.fadeOpacity, "fadeOpacity"),
     hideKey: isHoldKey(source.hideKey) ? source.hideKey : d.hideKey,
     // 随机取词是「绑了才有」的功能：旧档的值若与隐藏/展开键撞车就直接关掉，避免短按语义打架。
-    sampleKey: sanitizeSampleKey(source.sampleKey, isHoldKey(source.hideKey) ? source.hideKey : d.hideKey, isHoldKey(source.expandKey) ? source.expandKey : d.expandKey),
+    sampleKey: sanitizeSampleKey(
+      source.sampleKey,
+      isHoldKey(source.hideKey) ? source.hideKey : d.hideKey,
+      isHoldKey(source.expandKey) ? source.expandKey : d.expandKey,
+    ),
     // 旧版叫 peekHoldMs（穿透键长按判定）；升级后沿用作者的数值
     holdMs: clampNumber(source.holdMs ?? source.peekHoldMs, "holdMs"),
     expandKey: isHoldKey(source.expandKey) ? source.expandKey : d.expandKey,
@@ -298,22 +344,58 @@ export function sanitizeSettings(raw: unknown): SettingsValues {
 export type PresetName = "quiet" | "engaged";
 
 /** 预设管的六项；时间值存储仍是 ms，UI 一律按秒展示。 */
-export type PresetKey = "triggerDelay" | "quickMode" | "keepPopover" | "expandAuto" | "expandIdleMs" | "proofreadAuto";
+export type PresetKey =
+  | "triggerDelay"
+  | "quickMode"
+  | "keepPopover"
+  | "expandAuto"
+  | "expandIdleMs"
+  | "proofreadModelEnabled"
+  | "proofreadAuto";
 
-export const WRITING_PRESETS: Record<PresetName, Pick<SettingsValues, PresetKey>> = {
-  /** 静默：停笔 8 秒才出候选、30 秒才展开、不自动纠错。 */
-  quiet: { triggerDelay: 8000, quickMode: false, keepPopover: false, expandAuto: true, expandIdleMs: 30000, proofreadAuto: false },
-  /** 高参与：停笔 0.2 秒就出候选、候选一出就展开、浮窗常驻、纠错常开。 */
-  engaged: { triggerDelay: 200, quickMode: true, keepPopover: true, expandAuto: true, expandIdleMs: 250, proofreadAuto: true },
+export const WRITING_PRESETS: Record<
+  PresetName,
+  Pick<SettingsValues, PresetKey>
+> = {
+  /** 静默：停笔 8 秒才出候选、30 秒才展开；不自动运行模型纠错。 */
+  quiet: {
+    triggerDelay: 8000,
+    quickMode: false,
+    keepPopover: false,
+    expandAuto: true,
+    expandIdleMs: 30000,
+    proofreadModelEnabled: false,
+    proofreadAuto: false,
+  },
+  /** 高参与：停笔 0.2 秒就出候选、候选一出就展开、浮窗常驻、模型纠错自动运行。 */
+  engaged: {
+    triggerDelay: 200,
+    quickMode: true,
+    keepPopover: true,
+    expandAuto: true,
+    expandIdleMs: 250,
+    proofreadModelEnabled: true,
+    proofreadAuto: true,
+  },
 };
 
-export const PRESET_LABEL: Record<PresetName, string> = { quiet: "静默", engaged: "高参与" };
+export const PRESET_LABEL: Record<PresetName, string> = {
+  quiet: "静默",
+  engaged: "高参与",
+};
 
 /** 当前六项对应哪套预设；逐项全比（含数值），对不上就是自定义。不存预设名，机制与原档位一致。 */
-export function detectPreset(values: Pick<SettingsValues, PresetKey>): PresetName | "custom" {
+export function detectPreset(
+  values: Pick<SettingsValues, PresetKey>,
+): PresetName | "custom" {
   for (const name of ["quiet", "engaged"] as const) {
     const preset = WRITING_PRESETS[name];
-    if ((Object.keys(preset) as PresetKey[]).every((key) => preset[key] === values[key])) return name;
+    if (
+      (Object.keys(preset) as PresetKey[]).every(
+        (key) => preset[key] === values[key],
+      )
+    )
+      return name;
   }
   return "custom";
 }
@@ -327,11 +409,15 @@ export function formatSeconds(ms: number): string {
 export function applyPreset(
   name: PresetName,
   values: Pick<SettingsValues, PresetKey>,
-  onChange: <K extends keyof SettingsValues>(key: K, value: SettingsValues[K]) => void,
+  onChange: <K extends keyof SettingsValues>(
+    key: K,
+    value: SettingsValues[K],
+  ) => void,
 ): void {
   const preset = WRITING_PRESETS[name];
   for (const key of Object.keys(preset) as PresetKey[]) {
-    if (values[key] !== preset[key]) onChange(key, preset[key] as SettingsValues[typeof key]);
+    if (values[key] !== preset[key])
+      onChange(key, preset[key] as SettingsValues[typeof key]);
   }
 }
 
@@ -366,7 +452,8 @@ export function holdKeyChar(key: HoldKey): string {
     case "Space":
       return " ";
     case "Tab":
-      return "\t";case "Backslash":
+      return "\t";
+    case "Backslash":
       return "\\";
     case "Off":
       return "";
@@ -381,6 +468,9 @@ export const CODE_TO_HOLD_KEY: Record<string, HoldKey> = {
 };
 
 /** 根据 event.code 判断是否为某个长按键（不受 IME 影响）。 */
-export function matchesHoldKeyByCode(event: { code: string }, key: HoldKey): boolean {
+export function matchesHoldKeyByCode(
+  event: { code: string },
+  key: HoldKey,
+): boolean {
   return CODE_TO_HOLD_KEY[event.code] === key;
 }

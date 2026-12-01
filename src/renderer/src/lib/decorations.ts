@@ -19,6 +19,8 @@ export interface Decoration {
   kind: DecorationKind;
   /** 可选：同类装饰的细分（渲染成 data-tone，供 CSS 区分强弱）。 */
   tone?: string;
+  /** 可选：本地重复词项的组别；同一组的所有命中同色。 */
+  groupId?: string;
   /** 可选：当前关注的那一处（光标落在上面），渲染成 data-active。 */
   active?: boolean;
   /** 可选：零宽装饰旁边的小标签（渲染成 data-label，CSS 用 attr() 显示）。 */
@@ -36,7 +38,10 @@ export interface DecorationSegment {
  * 把正文按装饰切成若干段，供渲染层逐段生成 span。
  * 约定区间装饰互不重叠（调用方保证；若重叠，后者会被裁到前者之后）。零宽锚点消费当前位置但不消费文本，cursor 必须推进到锚点偏移。
  */
-export function splitByDecorations(text: string, decorations: Decoration[]): DecorationSegment[] {
+export function splitByDecorations(
+  text: string,
+  decorations: Decoration[],
+): DecorationSegment[] {
   if (decorations.length === 0) return [{ text, decoration: null, key: 0 }];
 
   const sorted = [...decorations]
@@ -53,7 +58,12 @@ export function splitByDecorations(text: string, decorations: Decoration[]): Dec
   for (const decoration of sorted) {
     const start = Math.max(decoration.start, cursor);
     const end = Math.max(decoration.end, start);
-    if (start > cursor) segments.push({ text: text.slice(cursor, start), decoration: null, key: key++ });
+    if (start > cursor)
+      segments.push({
+        text: text.slice(cursor, start),
+        decoration: null,
+        key: key++,
+      });
     if (end === start) {
       if (decoration.end === decoration.start) {
         segments.push({ text: "", decoration, key: key++ });
@@ -64,6 +74,7 @@ export function splitByDecorations(text: string, decorations: Decoration[]): Dec
     segments.push({ text: text.slice(start, end), decoration, key: key++ });
     cursor = end;
   }
-  if (cursor < text.length) segments.push({ text: text.slice(cursor), decoration: null, key: key++ });
+  if (cursor < text.length)
+    segments.push({ text: text.slice(cursor), decoration: null, key: key++ });
   return segments;
 }

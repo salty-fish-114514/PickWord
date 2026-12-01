@@ -6,9 +6,15 @@
 import type { CompletionRequest, CompletionResult } from "./types";
 import { platform } from "./platform";
 
-export type CompletionProvider = (request: CompletionRequest, signal: AbortSignal) => Promise<CompletionResult>;
+export type CompletionProvider = (
+  request: CompletionRequest,
+  signal: AbortSignal,
+) => Promise<CompletionResult>;
 
-export const realCompletionProvider: CompletionProvider = async (request, signal) => {
+export const realCompletionProvider: CompletionProvider = async (
+  request,
+  signal,
+) => {
   if (signal.aborted) throw new DOMException("请求已取消", "AbortError");
   const api = platform.api;
   if (!api) throw new Error("主进程尚未暴露补全接口。");
@@ -16,7 +22,8 @@ export const realCompletionProvider: CompletionProvider = async (request, signal
   signal.addEventListener("abort", onAbort, { once: true });
   try {
     const result = await api.complete(request);
-    if (signal.aborted || result.stopType === "cancelled") throw new DOMException("请求已取消", "AbortError");
+    if (signal.aborted || result.stopType === "cancelled")
+      throw new DOMException("请求已取消", "AbortError");
     return result;
   } finally {
     signal.removeEventListener("abort", onAbort);
@@ -43,7 +50,12 @@ export const mockCompletionProvider: CompletionProvider = (request, signal) =>
 
 function fakeFindings(prompt: string): string {
   const bodyStart = prompt.lastIndexOf("正文：\n");
-  const body = bodyStart === -1 ? prompt : prompt.slice(bodyStart + "正文：\n".length).split("\n\n请按格式输出。")[0];
+  const body =
+    bodyStart === -1
+      ? prompt
+      : prompt
+          .slice(bodyStart + "正文：\n".length)
+          .split("\n\n请按格式输出。")[0];
   const paragraphs = [...body.matchAll(/^\[(\d+)\] (.+)$/gm)].map((match) => ({
     id: Number(match[1]),
     text: match[2],
@@ -55,19 +67,27 @@ function fakeFindings(prompt: string): string {
     lines.push(`A|${first.id}|${quote}|演示模式：示例问题|示例改法`);
   }
 
-  // 演示行严格遵循与真实协议相同的段号 + 精确片段结构。
+  // 演示行严格遵循真实三锚点协议；按段号与段内偏移递增选取三处。
   outer: for (let i = 0; i < paragraphs.length; i += 1) {
-    for (let j = i; j < paragraphs.length; j += 1) {
-      const a = paragraphs[i];
-      const b = paragraphs[j];
-      for (let fromA = 0; fromA + 4 <= a.text.length; fromA += 1) {
-        const quote = a.text.slice(fromA, fromA + 4);
-        if (/[\s，。！？；：、“”「」]/u.test(quote)) continue;
-        const fromB = b.text.indexOf(quote, j === i ? fromA + 4 : 0);
-        if (fromB >= 0) {
-          lines.push(`B|${a.id}|${quote}|${b.id}|${quote}|演示模式：示例重复|`);
-          break outer;
+    for (let fromA = 0; fromA + 4 <= paragraphs[i].text.length; fromA += 1) {
+      const quote = paragraphs[i].text.slice(fromA, fromA + 4);
+      if (/[\s，。！？；：、“”「」]/u.test(quote)) continue;
+      const anchors: Array<{ id: number; start: number }> = [];
+      for (let j = i; j < paragraphs.length; j += 1) {
+        let at = paragraphs[j].text.indexOf(quote, j === i ? fromA + 4 : 0);
+        while (at >= 0) {
+          anchors.push({ id: paragraphs[j].id, start: at });
+          if (anchors.length === 3) break;
+          at = paragraphs[j].text.indexOf(quote, at + quote.length);
         }
+        if (anchors.length === 3) break;
+      }
+      if (anchors.length === 3) {
+        const [a, b, c] = anchors;
+        lines.push(
+          `B|${a.id}|${quote}|${b.id}|${quote}|${c.id}|${quote}|演示模式：示例重复|`,
+        );
+        break outer;
       }
     }
   }
@@ -80,6 +100,7 @@ export interface CompletionSource {
 }
 
 export function chooseCompletionSource(): CompletionSource {
-  if (platform.isElectron) return { provider: realCompletionProvider, isDemo: false };
+  if (platform.isElectron)
+    return { provider: realCompletionProvider, isDemo: false };
   return { provider: mockCompletionProvider, isDemo: true };
 }
